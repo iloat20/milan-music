@@ -1,9 +1,8 @@
 """成品 APK 的权限白名单断言。
 
-README 用整段篇幅承诺"只申请本地播放必需的权限、包里没有任何网络权限"，但在这之前
-那条承诺只靠人工 `aapt2 dump permissions` 核对 —— 谁误删了 manifest 里那行
+"只申请本地播放必需的权限、包里没有任何网络权限"这条产品承诺由本脚本变成退出码；
+README 不再维护权限清单，避免同一事实有两个会漂移的副本。谁误删 manifest 里那行
 `tools:node="remove"`，网络权限就会静默漏进成品，而所有测试与 lint 依然全绿。
-本脚本把那段文字变成退出码。
 
 用法（两种输入，输出等价）：
 
@@ -109,7 +108,7 @@ def main(argv):
             )
     for name in found:
         if name not in EXPECTED and name not in FORBIDDEN:
-            problems.append(f"白名单外的新权限：{name}（加权限是一次产品决定，请先更新 README 与本脚本）")
+            problems.append(f"白名单外的新权限：{name}（加权限是一次产品决定，请先更新本脚本的白名单）")
 
     if problems:
         for problem in problems:
