@@ -16,7 +16,7 @@ val keystoreProps: Provider<Properties> = providers.fileContents(
 }
 
 /** 唯一版本号来源；版本名由它派生（见 `defaultConfig`）。 */
-val appVersionCode = 89
+val appVersionCode = 99
 
 plugins {
     alias(libs.plugins.android.application)
@@ -28,6 +28,10 @@ plugins {
 android {
     namespace = "com.milan.music"
     compileSdk = 37
+    // Compose 1.13 / the 2026.12 BOM ship against Android 37.1 APIs; the project also
+    // uses the 37.2 platform-backdrop path. `compileSdkMinor` selects the minor SDK
+    // while `compileSdk` stays the integer API level AGP has always taken.
+    compileSdkMinor = 2
 
     defaultConfig {
         applicationId = "com.milan.music"
