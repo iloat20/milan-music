@@ -5,31 +5,29 @@ import java.util.concurrent.ConcurrentHashMap
 
 /**
  * `mediaId` → [Track], shared between the UI that builds the queue and the session
- * that resolves each item's metadata.
+ * that exposes it to the system.
  *
  * ## Why this exists
  *
- * [PlayerController.playQueue] used to attach a full `MediaMetadata` to every
- * `MediaItem` before handing the list to the session. For a 5 000-track library that
- * is 5 000 builder objects, 5 000 × 3 strings and one `Uri` each — allocated on the
- * main thread at the moment the user taps a row, then written into a Parcel and read
- * back out on the session side. None of it is needed to *queue* the tracks; it is
- * only needed for the item that is actually playing, plus the next one being
- * prepared.
+ * The player is fed `MediaItem`s directly (see [PlayerController.playQueue]) instead
+ * of going through `MediaSession.Callback.onAddMediaItems`, so each item already
+ * carries its own `MediaMetadata` for the notification and lock screen. What the
+ * queue does **not** carry is the [Track] object the UI needs: shuffle reorders the
+ * timeline, and `currentMediaItemIndex` is a position in shuffled order, not an
+ * index into the list the library handed over. Resolving the playing track (and its
+ * neighbours) by `mediaId` through this map is the only correct lookup.
  *
- * The queue therefore travels as `mediaId` + `uri` only, and
- * [PlaybackService]'s `MediaSession.Callback.onAddMediaItems` rebuilds the metadata
- * from this index when the session asks for it. The index is the single
- * `ConcurrentHashMap` both sides share, so the lookup is one hash probe per resolved
- * item instead of a second copy of the library.
+ * The session also reads it for items it did not build: a library browser starts its
+ * own queue, and the system can resume one after process death. Those items enter
+ * through `onAddMediaItems`, which seeds this map so the in-app player screen can
+ * show the same title, artwork and neighbours.
  *
  * ## Lifecycle
  *
  * Replaced wholesale on every [PlayerController.playQueue] and never cleared by
- * `PlayerController.release()`: a released controller can leave a live paused queue in
- * the session, and the session must still be able to resolve metadata for it (the
- * notification re-resolves artwork and text on every metadata refresh). It is
- * therefore bounded by "the tracks of the current queue", not by process lifetime.
+ * `PlayerController.onUiStopped()`: the controller and its listener live for the
+ * process, and a paused queue can outlive the UI. It is therefore bounded by "the
+ * tracks of the current queue", not by process lifetime.
  *
  * ## Same-process assumption
  *

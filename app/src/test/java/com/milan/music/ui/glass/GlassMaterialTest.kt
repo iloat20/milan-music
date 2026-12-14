@@ -22,14 +22,19 @@ import org.junit.Test
  * Kotlin 编译期读不到，JVM 反射可以——测试因此能断言"生效的确实是 Clear 的光学
  * 剖面"，而不只是"我调用了 glassStyleFor"。
  *
- * 守的六条，每条都对应一次真实事故或被用户否掉的现象：
+ * 守的八条，每条都对应一次真实事故或被用户否掉的现象：
  *
  *  - `whitePoint` 不为 0 → 亮背景上的面板整体提亮成奶白（用户：「面板太白了」）；
  *  - `contrast` 不为 0 → 同上，而且在 L≈0.87 上比白点更狠（+7.6 级）；
  *  - `specularIntensity` / `ambientResponse` 不为 0 → 外圈亮线回来，读成"塑料描边"；
  *  - `edgeShadow` 有 alpha → 一圈画上去的暗带回来（用户：「暗边还是很丑」）；
  *  - `refractionDetailIntensity` 归零 → 边缘没有二次折射细节（Regular 就是 0）；
- *  - `refractionStrength` 掉回 0.7 → 棱变浅，"弯折"看不出来。
+ *  - `refractionStrength` 掉回 0.7 → 棱变浅，"弯折"看不出来；
+ *  - `rimHighlight` / `edgeOutline` 非零 → Haze 2.2.0 预设自带的 1dp 亮带与外侧硬线
+ *    回来（用户：「玻璃的白边又回来了」）。2.0.1 没有这两个通道，第 26/27 批的归零
+ *    管不到它们——升级库时预设新增的绘制通道，这里就是报警器；
+ *  - `pressed` / `hovered` 缺失或过强 → 按压流光（2026-12-10）没了，或者反过来变成
+ *    塑料反光。色调链对瞬态反馈同样不许碰（`whitePointDelta` 恒为 null）。
  */
 @OptIn(ExperimentalHazeApi::class)
 class GlassMaterialTest {
@@ -112,6 +117,96 @@ class GlassMaterialTest {
     }
 
     @Test
+    fun edgeHasNoPresetRimHighlightOrOutline() {
+        // Haze 2.2.0 给 GlassStyleScope 新增了两个边缘绘制通道，Clear 预设直接启用：
+        //   - rimHighlight(1f, 1.dp, 0f)：贴边内侧的固定强度亮带，上下边最亮，
+        //     与光照无关——用户看到的「白边」就是它（玻璃的白边又回来了）；
+        //   - edgeOutline(黑 58%, 0.7.dp, 0f)：形状外侧的硬线，左右最重。
+        // 它们与 specular/ambient/edgeShadow 是并列的绘制通道，前三条归零管不到这两条。
+        // 库 KDoc 的关法：rimHighlight(0f, 0.dp, 0f) + edgeOutline(Color.Transparent, 0.dp)。
+        themes.forEach { (name, darkTheme) ->
+            val rim = Resolved.value(darkTheme, "rimHighlightIntensity") as Float
+            val rimWidth = Resolved.value(darkTheme, "rimHighlightWidth") as Float
+            val outlineAlpha = Resolved.color(darkTheme, "edgeOutlineColor").alpha
+            val outlineWidth = Resolved.value(darkTheme, "edgeOutlineWidth") as Float
+            assertEquals(
+                "$name 的 rimHighlight 强度是 $rim：非零会画出贴边 1dp 亮带，" +
+                    "就是用户说的「白边又回来了」（Clear 预设 1.0）。",
+                0f,
+                rim,
+                1e-6f,
+            )
+            assertEquals(
+                "$name 的 rimHighlight 宽度是 ${rimWidth}dp：强度归零后宽度也应清零" +
+                    "（Clear 预设 1dp）。",
+                0f,
+                rimWidth,
+                1e-6f,
+            )
+            assertEquals(
+                "$name 的 edgeOutline alpha 是 $outlineAlpha：非零会在形状外侧描一圈硬线" +
+                    "（Clear 预设黑 58%、0.7dp、左右最重）。",
+                0f,
+                outlineAlpha,
+                1e-6f,
+            )
+            assertEquals(
+                "$name 的 edgeOutline 宽度是 ${outlineWidth}dp：color 为 Transparent 时" +
+                    "库保证不画，宽度清零是双保险（Clear 预设 0.7dp）。",
+                0f,
+                outlineWidth,
+                1e-6f,
+            )
+        }
+    }
+
+    @Test
+    fun pressAndHoverCarryASubtleInteractionLight() {
+        // 2026-12-10：Haze 2.2 交互光照。pressed/hovered 声明后库里自动装指针观察，
+        // 光斑跟手指、松手即走 —— 与第 26/27 批清掉的"常驻绘制边"不是一类东西。
+        // 契约仍然是"轻"：光照留在柔和区间，折射只微调，色调链（whitePointDelta）
+        // 必须一个都不写 —— 第 21 批的归零契约对瞬态反馈同样成立。
+        themes.forEach { (name, darkTheme) ->
+            val pressLight = Resolved.nullable(darkTheme, "pressedInteraction.lightingIntensity")
+                ?: error("$name 没有声明按压光照：玻璃按下手感没了。")
+            val hoverLight = Resolved.nullable(darkTheme, "hoveredInteraction.lightingIntensity")
+                ?: error("$name 没有声明悬停光照。")
+            val pressRefract = Resolved.value(darkTheme, "pressedInteraction.refractionMultiplier.value") as Float
+            val pressValue = Resolved.memberFloat(pressLight, "value")
+            val hoverValue = Resolved.memberFloat(hoverLight, "value")
+
+            assertTrue(
+                "$name 按压光照是 $pressValue：太弱没有反馈（<0.2），太强就是塑料反光（>0.5）。",
+                pressValue in 0.2f..0.5f,
+            )
+            assertTrue(
+                "$name 悬停光照是 $hoverValue：应明显弱于按压（≤0.3）。",
+                hoverValue in 0.05f..0.3f,
+            )
+            assertTrue(
+                "$name 按压折射是 $pressRefract：只允许微调（1.0..1.4），大了就是哈哈镜。",
+                pressRefract in 1.0f..1.4f,
+            )
+            // 进出必须有动画（animate 的 toSpec/fromSpec），否则光斑是"跳"出来的。
+            assertTrue(
+                "$name 按压光照缺少进场动画规格。",
+                Resolved.nullable(darkTheme, "pressedInteraction.lightingIntensity.toSpec") != null,
+            )
+            assertTrue(
+                "$name 按压光照缺少退场动画规格。",
+                Resolved.nullable(darkTheme, "pressedInteraction.lightingIntensity.fromSpec") != null,
+            )
+            // 色调链：瞬态反馈也不许碰。
+            assertEquals(
+                "$name 写了 whitePointDelta：第 21 批的色调契约对瞬态反馈同样成立，" +
+                    "瞬态白点在浅色背景上会读成'闪白'。",
+                null,
+                Resolved.nullable(darkTheme, "pressedInteraction.whitePointDelta"),
+            )
+        }
+    }
+
+    @Test
     fun edgeRefractionDetailIsOn() {
         // Clear = 0.76，Regular = 0。这是"边缘有没有弯折"的开关，一旦被覆盖成 0，
         // 边缘就只剩光照、没有折射细节。
@@ -164,6 +259,7 @@ class GlassMaterialTest {
      * 库把这两个类型标成 `internal`，所以只能走反射。字段名与
      * `resolveGlassStyleValues(localStyle, explicitStyle, appearance)` 的签名是
      * haze-glass 2.0.1 的实际结构；升级库时若这里先报错，正好提醒复核校准值。
+     * 2.2.0 复核过：签名未变，`GlassStyleValues` 新增了 rimHighlight 与 edgeOutline 字段。
      */
     private object Resolved {
 
@@ -184,6 +280,25 @@ class GlassMaterialTest {
                 current = field.get(current)!!
             }
             return current
+        }
+
+        /** 同 [value]，但允许中间环节为 null（如未声明的交互响应）。 */
+        fun nullable(darkTheme: Boolean, path: String): Any? {
+            var current: Any? = resolve(darkTheme)
+            for (name in path.split('.')) {
+                if (current == null) return null
+                val field = current.javaClass.getDeclaredField(name)
+                field.isAccessible = true
+                current = field.get(current)
+            }
+            return current
+        }
+
+        /** 从任意实例读字段（不经过 GlassStyleValues 路径），如 GlassResponseValue.value。 */
+        fun memberFloat(target: Any, name: String): Float {
+            val field = target.javaClass.getDeclaredField(name)
+            field.isAccessible = true
+            return field.get(target) as Float
         }
 
         fun opticsFloat(darkTheme: Boolean, name: String): Float = value(darkTheme, "optics.$name") as Float

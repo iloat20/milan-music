@@ -69,4 +69,36 @@ class PlaybackStartPolicyTest {
     fun `an ordinary activity entry does not invent a play request`() {
         assertEquals(0L, nextPlayRequest(current = 0L, requested = false))
     }
+
+    @Test
+    fun `a background library load does not start playback`() {
+        val decision = decidePlaybackStart(
+            playRequest = 0L,
+            handledPlayRequest = 0L,
+            autoStarted = false,
+            resumed = false,
+        )
+        assertFalse(decision.proceed)
+    }
+
+    @Test
+    fun `a widget request survives until the screen is resumed`() {
+        val blocked = decidePlaybackStart(
+            playRequest = 3L,
+            handledPlayRequest = 2L,
+            autoStarted = true,
+            resumed = false,
+        )
+        assertFalse(blocked.proceed)
+        assertTrue(blocked.explicitPlay)
+
+        val allowed = decidePlaybackStart(
+            playRequest = 3L,
+            handledPlayRequest = 2L,
+            autoStarted = true,
+            resumed = true,
+        )
+        assertTrue(allowed.proceed)
+        assertTrue(allowed.explicitPlay)
+    }
 }

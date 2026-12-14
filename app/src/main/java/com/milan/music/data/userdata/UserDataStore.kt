@@ -22,6 +22,14 @@ data class UserData(
     val favorites: List<Long> = emptyList(),
 )
 
+/**
+ * Pure favorite toggle: an already-present id is removed, an absent id is appended to the
+ * end. Extracted as a top-level function so the rule can be asserted in a JVM test without a
+ * DataStore or an Android context.
+ */
+internal fun UserData.withFavoriteToggled(trackId: Long): UserData =
+    copy(favorites = if (trackId in favorites) favorites - trackId else favorites + trackId)
+
 private val Context.userDataStore: DataStore<Preferences> by
     preferencesDataStore(
         name = "milan_user_data",
@@ -72,15 +80,7 @@ class UserDataStore(private val context: Context) {
         }
     }
 
-    suspend fun toggleFavorite(trackId: Long) = mutate { userData ->
-        userData.copy(
-            favorites = if (trackId in userData.favorites) {
-                userData.favorites - trackId
-            } else {
-                userData.favorites + trackId
-            },
-        )
-    }
+    suspend fun toggleFavorite(trackId: Long) = mutate { it.withFavoriteToggled(trackId) }
 
     private companion object {
         const val TAG = "UserData"

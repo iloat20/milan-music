@@ -27,17 +27,12 @@ class MilanMusicApp : Application() {
         // 这个开关只影响之后挂载的节点，放在 Application 里是唯一不会晚的位置。
         HazeFeatureFlags.isPlatformBackdropEnabled = true
 
-        // The session is not bound here. It is still bound on every launch that has
-        // audio permission — not by this file, but by HomeScreen, which starts
-        // playback as soon as the library is ready (`autoStarted`). That is intended:
-        // opening the app starts the music.
-        //
-        // The bill is the one an eager connect here would have carried. A
-        // MediaController is a bound client, so the service it binds stays alive for
-        // as long as the process does; doing the connect in this method would only
-        // have moved the same cost earlier and added a second connect path next to
-        // PlayerController's `pendingAction`. What that means for teardown is
-        // documented on PlayerController.onUiStopped.
+        // The service is not started here. HomeScreen starts playback once the library
+        // is ready *and the screen is resumed*; the player then asks for the session
+        // host on its first audible frame (`PlayerController.ensureSessionHost`) and
+        // MainActivity re-arms it on every return to the foreground. Starting the
+        // service here would only move the same cost earlier and add a second path
+        // next to the one the player already owns.
 
         // 上一次进程是被什么杀掉的。只在 API 30+ 有效，读取与去重都在 IO 线程上，
         // 这里不等结果。见 ExitReasonReporter。

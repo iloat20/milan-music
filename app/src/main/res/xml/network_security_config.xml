@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  这个应用没有任何网络能力：Manifest 把 INTERNET / ACCESS_NETWORK_STATE 用
+  tools:node="remove" 移除，Media3 的 HTTP 数据源永远不会被用到。
+
+  Android 17 起 `android:usesCleartextTraffic` 进入弃用计划，官方给的方向是改用
+  网络安全配置文件。这里显式拒绝一切明文流量，等于把"没有网络"这件事从
+  "没有权限"再钉一遍：即使将来某个依赖悄悄拉进网络权限，也不会静默走 HTTP。
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+</network-security-config>

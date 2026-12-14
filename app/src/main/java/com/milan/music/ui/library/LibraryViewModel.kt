@@ -33,6 +33,7 @@ import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class LibraryUiState(
     val tracks: List<Track> = emptyList(),
@@ -48,20 +49,109 @@ private data class SortedLibrary(
 )
 
 /**
- * Decorate-sort-undecorate: `sortedBy` recomputes its selector on every comparison
- * (O(n log n) calls), so lowercase keys are materialised once per element instead.
+ * A track with its lowercase search/sort keys materialised once.
+ *
+ * The previous implementation called `lowercase()` inside the comparator, which TimSort
+ * invokes O(n log n) times, and `contains(ignoreCase = true)` folded case again on
+ * every character of every field for every keystroke. At 5 000 tracks that is hundreds
+ * of thousands of throwaway strings per query. Keys are now computed once per library
+ * change; filtering and sorting only read them.
  */
-private inline fun <T, K : Comparable<K>> List<T>.sortByCached(key: (T) -> K): List<T> =
-    map { it to key(it) }.sortedBy { it.second }.map { it.first }
+private class IndexedTrack(
+    val track: Track,
+    val titleKey: String,
+    val artistKey: String,
+    val albumKey: String,
+) {
+    val id: Long get() = track.id
+
+    /**
+     * One field scan instead of three. NUL cannot be typed into the search box, so a
+     * needle can never span the separator and match across two fields.
+     */
+    val searchKey: String = titleKey + '\u0000' + artistKey + '\u0000' + albumKey
+}
+
+private fun indexOf(tracks: List<Track>): List<IndexedTrack> = tracks.map { track ->
+    IndexedTrack(
+        track = track,
+        titleKey = track.title.lowercase(),
+        artistKey = track.artist.lowercase(),
+        albumKey = track.album.lowercase(),
+    )
+}
+
+/** Sentinel that sorts missing fields last without depending on the UI language. */
+private const val LastSortKey = "\uFFFF"
+
+private fun String.orLast(): String = if (isBlank()) LastSortKey else this
+
+private val TitleOrder: Comparator<IndexedTrack> =
+    compareBy { it.titleKey.orLast() }
 
 /**
- * 排序键：折叠大小写，缺失字段统一排到最后。
+ * Artist order subsumes the old "sort by title, then by artist" pair.
  *
- * 原先排序用的是 `Track.displayTitle` 这类**显示**字段，而它会把空标题折叠成"未知曲目"——
- * 于是排序结果依赖界面语言。现在模型只给原值，缺失项用一个语言无关的哨兵顶到末尾，
- * 位置与旧行为一致。
+ * Two stable sorts produced artist-major/title-minor; one comparator gives the same
+ * order and walks the list once instead of twice.
  */
-private fun String.sortKeyOrLast(): String = ifBlank { "\uFFFF" }.lowercase()
+private val ArtistOrder: Comparator<IndexedTrack> =
+    compareBy<IndexedTrack> { it.artistKey.orLast() }
+        .thenBy { it.titleKey.orLast() }
+
+/** Album order subsumes "sort by track number, then by album". */
+private val AlbumOrder: Comparator<IndexedTrack> =
+    compareBy<IndexedTrack> { it.albumKey.orLast() }
+        .thenBy { it.track.trackNumber }
+
+private val DateOrder: Comparator<IndexedTrack> =
+    compareByDescending { it.track.dateAdded }
+
+private val DurationOrder: Comparator<IndexedTrack> =
+    compareByDescending { it.track.duration }
+
+/**
+ * The library and its precomputed keys, published as one immutable value.
+ *
+ * The active sort order is materialised once; other modes are built on the (rare)
+ * sort-mode change. A query filters an already-ordered list, which preserves order,
+ * so the keystroke path does no sorting at all. The old pipeline sorted the whole
+ * library on every debounced query and materialised lowercase keys inside the
+ * comparator.
+ */
+private class LibraryIndex(
+    val tracks: List<Track> = emptyList(),
+    private val entries: List<IndexedTrack> = emptyList(),
+    initialMode: SortMode = SortMode.TITLE,
+) {
+    private val orders = HashMap<SortMode, List<IndexedTrack>>(2)
+
+    init {
+        if (entries.isNotEmpty()) {
+            orders[initialMode] = entries.sortedWith(comparatorFor(initialMode))
+        }
+    }
+
+    fun ordered(mode: SortMode): List<IndexedTrack> =
+        orders.getOrPut(mode) { entries.sortedWith(comparatorFor(mode)) }
+
+    companion object {
+        fun of(tracks: List<Track>, initialMode: SortMode): LibraryIndex =
+            if (tracks.isEmpty()) {
+                LibraryIndex()
+            } else {
+                LibraryIndex(tracks = tracks, entries = indexOf(tracks), initialMode = initialMode)
+            }
+    }
+}
+
+private fun comparatorFor(mode: SortMode): Comparator<IndexedTrack> = when (mode) {
+    SortMode.TITLE -> TitleOrder
+    SortMode.ARTIST -> ArtistOrder
+    SortMode.ALBUM -> AlbumOrder
+    SortMode.DATE_ADDED -> DateOrder
+    SortMode.DURATION -> DurationOrder
+}
 
 class LibraryViewModel(
     private val mediaStore: MediaStoreRepository,
@@ -72,7 +162,7 @@ class LibraryViewModel(
     private val playbackStartGate: PlaybackStartGate,
 ) : ViewModel() {
 
-    private val allTracks = MutableStateFlow<List<Track>>(emptyList())
+    private val library = MutableStateFlow(LibraryIndex())
     private val queryInput = MutableStateFlow("")
     private val loading = MutableStateFlow(true)
     private var cacheLoaded = false
@@ -109,39 +199,28 @@ class LibraryViewModel(
      * full filter-and-sort over the whole library.
      */
     private val sortedLibrary: StateFlow<SortedLibrary> = combine(
-        allTracks,
+        library,
         debouncedQuery,
         sortModeFlow,
-    ) { tracks, currentQuery, sort ->
-        val filtered = if (currentQuery.isBlank()) {
-            tracks
+    ) { index, currentQuery, sort ->
+        // Fold the needle once. `contains(ignoreCase = true)` used to fold every
+        // character of every field on every comparison; the fields are already folded.
+        val needle = currentQuery.lowercase()
+        val ordered = index.ordered(sort)
+        val filtered = if (needle.isBlank()) {
+            ordered
         } else {
-            tracks.filter { track ->
-                track.title.contains(currentQuery, ignoreCase = true) ||
-                    track.artist.contains(currentQuery, ignoreCase = true) ||
-                    track.album.contains(currentQuery, ignoreCase = true)
+            ordered.filter { entry ->
+                entry.searchKey.contains(needle)
             }
         }
 
-        val sorted = when (sort) {
-            SortMode.TITLE -> filtered.sortByCached { it.title.sortKeyOrLast() }
-            // Chained stable sorts: sort by the secondary key first, then the
-            // primary — TimSort's stability keeps the secondary ordering intact.
-            SortMode.ARTIST -> filtered
-                .sortByCached { it.title.sortKeyOrLast() }
-                .sortByCached { it.artist.sortKeyOrLast() }
-            SortMode.ALBUM -> filtered
-                .sortByCached { it.trackNumber }
-                .sortByCached { it.album.sortKeyOrLast() }
-            SortMode.DATE_ADDED -> filtered.sortedByDescending { it.dateAdded }
-            SortMode.DURATION -> filtered.sortedByDescending { it.duration }
-        }
-
-        SortedLibrary(sorted, sort)
+        // Filtering preserves the order, so no sort runs on the query path.
+        SortedLibrary(filtered.map { it.track }, sort)
     }
         // `viewModelScope` runs on Dispatchers.Main: without this, a 5k-track
-        // filter + lowercase-keyed sort would block the UI thread on every
-        // keystroke that survives the debounce and on every sort-mode change.
+        // filter + sort would block the UI thread on every keystroke that survives
+        // the debounce and on every sort-mode change.
         .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), SortedLibrary())
 
@@ -149,12 +228,12 @@ class LibraryViewModel(
         sortedLibrary,
         userDataFlow,
         loading,
-    ) { library, user, isLoading ->
+    ) { sorted, user, isLoading ->
         val favoriteIds = user.favorites.toHashSet()
         LibraryUiState(
-            tracks = library.tracks,
-            favorites = library.tracks.filter { it.id in favoriteIds },
-            sortMode = library.sortMode,
+            tracks = sorted.tracks,
+            favorites = sorted.tracks.filter { it.id in favoriteIds },
+            sortMode = sorted.sortMode,
             loading = isLoading,
         )
     }
@@ -186,7 +265,7 @@ class LibraryViewModel(
             // memory and identical to what the UI would show after a matching stamp;
             // waiting for a binder round trip only delays the first content frame.
             if (cached.isNotEmpty()) {
-                allTracks.value = cached
+                publishTracks(cached)
                 loading.value = false
             }
 
@@ -271,7 +350,7 @@ class LibraryViewModel(
             // refresh. `Track` is a data class over the same columns the cache
             // serialises, so list equality is exactly "what the user sees differs".
             if (cached != fresh) {
-                allTracks.value = fresh
+                publishTracks(fresh)
             }
             // Saved even when the rows match: the payload also carries the stamp, and
             // this is what lets the next launch skip the scan. A cache written before
@@ -332,6 +411,26 @@ class LibraryViewModel(
         }
     }
 
+    /**
+     * Publishes rows and their keys as one value, with the folding off the main thread.
+     *
+     * `lowercase()` has to walk all three fields of every row; doing that on the UI
+     * thread is the one part of this pipeline that cannot be hidden behind the 180 ms
+     * query debounce.
+     */
+    private suspend fun publishTracks(tracks: List<Track>) {
+        if (tracks.isEmpty()) {
+            library.value = LibraryIndex()
+            return
+        }
+        // Fold keys and materialise the active order once, off the main thread. This is
+        // the only place a query's order is built; a keystroke just filters it.
+        val index = withContext(Dispatchers.Default) {
+            LibraryIndex.of(tracks, sortModeFlow.value)
+        }
+        library.value = index
+    }
+
     private suspend fun scan() {
         loading.value = true
         // Same ordering rule as [ensureLoaded]: stamp before the rows, so a change
@@ -345,16 +444,16 @@ class LibraryViewModel(
         // the path that runs when the user already believes something is wrong. Neither
         // a partial cursor nor a provider that answers with zero rows while it rebuilds
         // may empty the library *and* stamp that state as current.
-        if (!shouldApplyScan(scan.tracks.size, scan.complete, allTracks.value.size)) {
+        if (!shouldApplyScan(scan.tracks.size, scan.complete, library.value.tracks.size)) {
             Log.w(
                 TAG,
                 "refresh incomplete=${!scan.complete} read=${scan.tracks.size} " +
-                    "cached=${allTracks.value.size}; keeping the library",
+                    "cached=${library.value.tracks.size}; keeping the library",
             )
             loading.value = false
             return
         }
-        allTracks.value = scan.tracks
+        publishTracks(scan.tracks)
         libraryCache.save(scan.tracks, stamp)
         libraryRevision.bump()
         loading.value = false

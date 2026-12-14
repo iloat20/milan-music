@@ -1,7 +1,10 @@
 package com.milan.music.ui.glass
 
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.dp
+import com.milan.music.ui.theme.MilanMotion
 import dev.chrisbanes.haze.ExperimentalHazeApi
 import dev.chrisbanes.haze.glass.GlassStyle
 
@@ -58,6 +61,30 @@ internal const val GlassChromaticAberration = 0.12f
  * "Color.Transparent disables the dark edge"。浮起感只由 `GlassSurface` 的投影给出，
  * 边界感只由折射给出（有背景细节时）。
  *
+ * **四、2.2.0 的两条新边（2026-12-10）**。Haze 2.0.1 → 2.2.0 升级后白边"又回来了"：
+ * 2.2.0 给 `GlassStyleScope` 新增了两个边缘绘制通道，`GlassStyle.clear` 预设直接启用——
+ *
+ * - `rimHighlight(1f, 1.dp, 0f)`：贴边**内侧**的固定强度亮带，上下边最亮，
+ *   与光照方向、镜面高光都无关——这就是那条 1dp 白边（1.0.51 删掉的手画描边是它的旧形态）；
+ * - `edgeOutline(黑 58%, 0.7.dp, topAndBottomStrength = 0f)`：形状**外侧**的硬线，
+ *   左右最重。
+ *
+ * 第 21/26/27 批归零的 specular/ambient/edgeShadow 在 2.2.0 里仍然有效，但它们管不到
+ * 这两个新通道，所以归零后白边照样在。库 KDoc 给的关法（"Write
+ * `edgeOutline(Color.Transparent, 0.dp)` and `rimHighlight(0f, 0.dp, 0f)` after it to
+ * remove the edges"）就是下面两行。回放顺序是 Regular → local → 显式 style，
+ * `then` 块最后执行，覆盖成立。
+ *
+ * **五、按压流光（2026-12-10）**。Haze 2.2 同时带来了交互光照：`pressed` / `hovered`
+ * 一旦声明，库里自动安装指针观察（不消费触摸、不影响点击），光斑以手指位置为中心、
+ * 半径 = `interactionLightRadiusFraction`（默认 0.7）× 最短边。与第 26/27 批关掉的
+ * "常驻绘制边"不是一类东西——它只在手指按下时出现，松手即走。
+ *
+ * 参数刻意压得轻：光照 0.34（hover 0.16）、折射 ×1.12，色调链不动
+ * （`whitePointDelta` 保持 0，守住第 21 批的契约）。进快出慢（FastMs/MediumMs，
+ * 走 `MilanMotion` token，裸时长过不了 `MilanMotionTest` 门禁），
+ * 读作"手指压出的光"而不是"按钮闪一下"。
+ *
  * 保留覆盖的只有形状与色散。折射剖面（0.85 / `Edge(28dp)` / 56dp）、1.25dp 浅模糊
  * 全部按库的 iOS 27 校准值走。
  */
@@ -73,5 +100,21 @@ internal fun glassStyleFor(cornerShape: RoundedCornerShape): GlassStyle = GlassS
     ambientResponse(0f)
     // 三、连暗带也关掉：它是画出来的描边，不是光学。文档明确 Transparent 即禁用。
     edgeShadow(Color.Transparent)
+    // 四、2.2.0 新增的两条边缘绘制通道：clear 预设的 1dp 亮带（rimHighlight）与
+    // 0.7dp 外侧硬线（edgeOutline）。第 21/26/27 批的归零管不到它们，必须显式关。
+    // 关法取自库 KDoc 对 GlassStyle.clear 的原话。
+    rimHighlight(0f, 0.dp, 0f)
+    edgeOutline(Color.Transparent, 0.dp)
     chromaticAberrationStrength(GlassChromaticAberration)
+    // 五、按压/悬停流光：声明即装指针观察，光斑跟手指，瞬态不常驻。
+    // 色调链不动（whitePointDelta 不写）；进快出慢，读作"压出来的光"。
+    hovered {
+        lightingIntensity(0.16f)
+    }
+    pressed {
+        animate(toSpec = tween(MilanMotion.FastMs), fromSpec = tween(MilanMotion.MediumMs)) {
+            lightingIntensity(0.34f)
+            refractionMultiplier(1.12f)
+        }
+    }
 }

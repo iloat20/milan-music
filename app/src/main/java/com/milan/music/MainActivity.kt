@@ -57,6 +57,21 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
+     * 回前台时补一次"会话宿主"请求。
+     *
+     * 播放不依赖服务，但通知栏、锁屏、蓝牙和前台保活依赖它。系统可以在应用不可见
+     * 时回收一个只挂着暂停队列的服务；没有这一步，控制器的 `sessionHostRequested`
+     * 还是 true，之后再也不会有 startService，通知栏就一直缺席。
+     *
+     * 放在 onCreate 之后、onResume 之前，正是应用已经可见、后台启动限制不生效的
+     * 时刻；服务已在运行时这次调用是空操作。
+     */
+    override fun onStart() {
+        super.onStart()
+        container.player.onUiStarted()
+    }
+
+    /**
      * The controller is told the UI left the foreground — and this hook stays in the
      * Activity on purpose (review P3-4 asked to move it down; that is the wrong target).
      *

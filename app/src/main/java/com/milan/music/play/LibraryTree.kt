@@ -73,8 +73,8 @@ internal fun pageSlice(total: Int, page: Int, pageSize: Int): IntRange {
  *
  * The tree is grouped once per library revision and kept in memory: browsing is a
  * low-frequency operation, but `onGetChildren` is called for every page, and decoding
- * the library cache on each call would turn a scroll in Android Auto into repeated
- * megabyte JSON parses. `MediaItem` objects are built per page and never retained, so
+ * the library snapshot on each call would turn a scroll in Android Auto into repeated
+ * full-library parses. `MediaItem` objects are built per page and never retained, so
  * the resident cost is the `Track` objects plus the grouping indices, not 5 000
  * metadata bundles.
  */
@@ -94,24 +94,46 @@ internal class LibraryTree(
         val unknownAlbum: String,
     )
 
-    private data class AlbumEntry(val id: Long, val title: String, val artist: String)
+    private data class AlbumEntry(
+        val id: Long,
+        val title: String,
+        val artist: String,
+    ) {
+        /** Folded once; [albums] used to lowercase inside the comparator. */
+        val titleKey: String = title.lowercase()
+    }
+
+    /** A track plus the labels and folded keys the tree sorts on. */
+    private class KeyedTrack(
+        val track: Track,
+        val title: String,
+        val artist: String,
+        val album: String,
+    ) {
+        val titleKey: String = title.lowercase()
+        val artistKey: String = artist.lowercase()
+        val albumKey: String = album.lowercase()
+    }
 
     private class Snapshot(
         val byId: Map<Long, Track>,
         val songs: List<Track>,
         val albums: List<AlbumEntry>,
+        val albumsById: Map<Long, AlbumEntry>,
         val artists: List<String>,
         val albumTracks: Map<Long, List<Track>>,
         val artistTracks: Map<String, List<Track>>,
     )
 
+    private class CachedSnapshot(
+        val revision: Long,
+        val snapshot: Snapshot,
+    )
+
     private val mutex = Mutex()
 
     @Volatile
-    private var cached: Snapshot? = null
-
-    @Volatile
-    private var cachedRevision = Long.MIN_VALUE
+    private var cached: CachedSnapshot? = null
 
     /** The root is static and must be answerable before the library is read. */
     fun rootItem(): MediaItem = containerItem(LibraryIds.ROOT, labels.root)
@@ -123,11 +145,15 @@ internal class LibraryTree(
      * `onAddMediaItems` is a plain callback. A browser that just read the children has
      * populated [cached]; a miss (first call, revision changed) is fine and simply
      * leaves the item's own metadata in place.
+     *
+     * [cached] is one immutable holder rather than separate `cached` / `revision`
+     * volatiles: two reads could otherwise observe an old snapshot paired with a new
+     * revision and return yesterday's track under today's label.
      */
     fun cachedTrack(mediaId: String): Track? {
-        val snapshot = cached ?: return null
-        if (cachedRevision != revision()) return null
-        return mediaId.toLongOrNull()?.let(snapshot.byId::get)
+        val entry = cached ?: return null
+        if (entry.revision != revision()) return null
+        return mediaId.toLongOrNull()?.let(entry.snapshot.byId::get)
     }
 
     /**
@@ -178,13 +204,18 @@ internal class LibraryTree(
         val snapshot = snapshot()
         val albumId = LibraryIds.albumId(id)
         if (albumId != null) {
-            return snapshot.albums.firstOrNull { it.id == albumId }
+            // Map lookup instead of a linear scan: `onGetItem` is called per browsed
+            // item, and a 5 000-album scan per call was O(n²) across a browse session.
+            return snapshot.albumsById[albumId]
                 ?.let { containerItem(id, it.title, it.artist) }
         }
         val artistName = LibraryIds.artistName(id)
         if (artistName != null) {
-            return snapshot.artists.firstOrNull { it == artistName }
-                ?.let { containerItem(id, it) }
+            return if (snapshot.artistTracks.containsKey(artistName)) {
+                containerItem(id, artistName)
+            } else {
+                null
+            }
         }
         return id.toLongOrNull()?.let { snapshot.byId[it] }?.toMediaItem()
     }
@@ -213,43 +244,53 @@ internal class LibraryTree(
 
     private suspend fun snapshot(): Snapshot {
         val currentRevision = revision()
-        cached?.let { if (cachedRevision == currentRevision) return it }
+        cached?.let { if (it.revision == currentRevision) return it.snapshot }
         return mutex.withLock {
             val again = cached
-            if (again != null && cachedRevision == currentRevision) {
-                return@withLock again
+            if (again != null && again.revision == currentRevision) {
+                return@withLock again.snapshot
             }
             // The revision is read *before* the rows, mirroring LibraryViewModel's
             // stamp-before-scan rule: a save landing in between labels the rows with
             // an older revision, which costs one extra rebuild instead of serving
             // stale rows under a current label.
             val built = withContext(Dispatchers.Default) { build(loadTracks()) }
-            cached = built
-            cachedRevision = currentRevision
+            cached = CachedSnapshot(currentRevision, built)
             built
         }
     }
 
     private fun build(tracks: List<Track>): Snapshot {
-        val byId = tracks.associateBy { it.id }
+        // Labels and folded keys are materialised once. The old build called
+        // `titleLabel().lowercase()` inside comparators, so a 5 000-track sort folded
+        // the same strings tens of thousands of times.
+        val entries = tracks.map { track ->
+            KeyedTrack(
+                track = track,
+                title = titleLabel(track),
+                artist = artistLabel(track),
+                album = albumLabel(track),
+            )
+        }
+        val byId = entries.associate { it.track.id to it.track }
 
-        val songs = tracks.sortedWith(
-            compareBy({ it.titleLabel().lowercase() }, { it.artistLabel().lowercase() }, { it.id }),
-        )
+        val songs = entries
+            .sortedWith(compareBy({ it.titleKey }, { it.artistKey }, { it.track.id }))
+            .map { it.track }
 
         // `albumId = 0` is MediaStore's "no album tag" value. Grouping on it alone put
         // every untagged track in one container with one cover; split those by their
         // album/artist text instead. The synthetic id is negative so it can never
         // collide with a real MediaStore album id, and keys are assigned in sorted
         // order so a rescan with a different row order keeps the same id.
-        val albumKey: (Track) -> String = { track ->
-            if (track.albumId > 0L) {
-                "id:${track.albumId}"
+        val albumKey: (KeyedTrack) -> String = { entry ->
+            if (entry.track.albumId > 0L) {
+                "id:${entry.track.albumId}"
             } else {
-                "meta:${track.albumLabel()}\u0000${track.artistLabel()}"
+                "meta:${entry.album}\u0000${entry.artist}"
             }
         }
-        val groupedByAlbum = tracks.groupBy(albumKey)
+        val groupedByAlbum = entries.groupBy(albumKey)
         val syntheticIds = HashSet<Long>()
         val albumIds = HashMap<String, Long>(groupedByAlbum.size)
         for (key in groupedByAlbum.keys.sorted()) {
@@ -262,49 +303,67 @@ internal class LibraryTree(
             }
         }
         val albumTracks = groupedByAlbum.entries.associate { (key, list) ->
-            albumIds.getValue(key) to list.sortedWith(
-                compareBy({ it.trackNumber }, { it.titleLabel().lowercase() }, { it.id }),
-            )
-        }
-        val albums = albumTracks.map { (albumId, list) ->
-            AlbumEntry(
-                id = albumId,
-                title = list.first().albumLabel(),
-                artist = list.first().artistLabel(),
-            )
-        }.sortedWith(compareBy({ it.title.lowercase() }, { it.id }))
-
-        val artistTracks = tracks
-            .groupBy { it.artistLabel() }
-            .mapValues { (_, list) ->
-                list.sortedWith(
+            albumIds.getValue(key) to list
+                .sortedWith(
                     compareBy(
-                        { it.albumLabel().lowercase() },
-                        { it.trackNumber },
-                        { it.titleLabel().lowercase() },
-                        { it.id },
+                        { it.track.trackNumber },
+                        { it.titleKey },
+                        { it.track.id },
                     ),
                 )
+                .map { it.track }
+        }
+        val albums = groupedByAlbum.entries
+            .map { (key, list) ->
+                val first = list.first()
+                AlbumEntry(
+                    id = albumIds.getValue(key),
+                    title = first.album,
+                    artist = first.artist,
+                )
             }
-        val artists = artistTracks.keys.sortedBy { it.lowercase() }
+            .sortedWith(compareBy({ it.titleKey }, { it.id }))
+        val albumsById = albums.associateBy { it.id }
+
+        val artistTracks = entries
+            .groupBy { it.artist }
+            .mapValues { (_, list) ->
+                list
+                    .sortedWith(
+                        compareBy(
+                            { it.albumKey },
+                            { it.track.trackNumber },
+                            { it.titleKey },
+                            { it.track.id },
+                        ),
+                    )
+                    .map { it.track }
+            }
+        // O(1) key lookup per comparison; `sortedBy { it.lowercase() }` folded the
+        // artist name O(n log n) times.
+        val artistKeys = artistTracks.keys.associateWith { it.lowercase() }
+        val artists = artistTracks.keys.sortedWith { left, right ->
+            artistKeys.getValue(left).compareTo(artistKeys.getValue(right))
+        }
 
         return Snapshot(
             byId = byId,
             songs = songs,
             albums = albums,
+            albumsById = albumsById,
             artists = artists,
             albumTracks = albumTracks,
             artistTracks = artistTracks,
         )
     }
 
-    private fun Track.titleLabel(): String = title.ifBlank { labels.untitled }
+    private fun titleLabel(track: Track): String = track.title.ifBlank { labels.untitled }
 
-    private fun Track.artistLabel(): String =
-        artist.takeIf { it.isKnownTag() } ?: labels.unknownArtist
+    private fun artistLabel(track: Track): String =
+        track.artist.takeIf { it.isKnownTag() } ?: labels.unknownArtist
 
-    private fun Track.albumLabel(): String =
-        album.takeIf { it.isKnownTag() } ?: labels.unknownAlbum
+    private fun albumLabel(track: Track): String =
+        track.album.takeIf { it.isKnownTag() } ?: labels.unknownAlbum
 
     private fun String.isKnownTag(): Boolean = isNotBlank() && this != Track.UNKNOWN
 
@@ -313,10 +372,10 @@ internal class LibraryTree(
         .setUri(uri)
         .setMediaMetadata(
             MediaMetadata.Builder()
-                .setTitle(titleLabel())
-                .setArtist(artistLabel())
-                .setAlbumArtist(albumArtist.takeIf { it.isKnownTag() } ?: artistLabel())
-                .setAlbumTitle(albumLabel())
+                .setTitle(titleLabel(this))
+                .setArtist(artistLabel(this))
+                .setAlbumArtist(albumArtist.takeIf { it.isKnownTag() } ?: artistLabel(this))
+                .setAlbumTitle(albumLabel(this))
                 .setDurationMs(duration)
                 .setTrackNumber(trackNumber.takeIf { it > 0 })
                 .setReleaseYear(year.takeIf { it > 0 })

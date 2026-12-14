@@ -13,6 +13,8 @@ import com.milan.music.play.PlaybackProgress
 import com.milan.music.play.PlayerController
 import com.milan.music.play.PlayerUiState
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
@@ -112,13 +114,17 @@ internal class PlayerViewModel(
      * 外面再调一次 `loadPlayerArtwork`，在缓存确实是空的时候只会把解码再走一遍，失败路径
      * 的等待时间翻倍。
      */
-    suspend fun loadArtwork(track: Track): PlayerArtwork {
+    suspend fun loadArtwork(track: Track): PlayerArtwork = coroutineScope {
+        // The backdrop is a different cache entry at a different size; it does not
+        // depend on the cover and used to run strictly after it. Starting it now lets
+        // one provider read overlap the other, shaving a decode off track changes.
+        val hazeDeferred = async { artwork.loadBackdrop(track) }
         val mirror = artwork.loadReflection(track)
         val cover = artwork.loadPlayerArtwork(track)
-        val haze = artwork.loadBackdrop(track)
+        val haze = hazeDeferred.await()
         // 推色失败时 palette 是 null：调用方保留上一套颜色，不要切回兜底色（那是一次闪烁）。
         val palette = haze?.let { withContext(Dispatchers.Default) { paletteOfBitmap(it) } }
-        return PlayerArtwork(
+        PlayerArtwork(
             trackId = track.id,
             cover = cover,
             mirror = mirror,

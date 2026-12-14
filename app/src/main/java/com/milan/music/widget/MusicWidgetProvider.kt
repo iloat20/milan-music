@@ -166,7 +166,20 @@ class MusicWidgetProvider : AppWidgetProvider() {
             },
         )
 
-        manager.updateAppWidget(widgetId, views)
+        // Android 17 (API 37) enforces a bitmap budget on RemoteViews: `system_server` sums
+        // the image payload of every size bucket and *rejects* the update with
+        // IllegalArgumentException once it is over `mMaxWidgetBitmapMemory` (API 36 only
+        // logged a warning). One 256 px ARGB cover is ~262 KB per bucket and the launcher
+        // keeps several buckets per instance, so the retry drops the artwork instead of
+        // letting the card disappear. Text and the transport button survive because they
+        // cost no bitmap.
+        try {
+            manager.updateAppWidget(widgetId, views)
+        } catch (error: IllegalArgumentException) {
+            Log.w(TAG, "widget update over the bitmap budget; retrying without art", error)
+            views.setImageViewBitmap(R.id.widget_cover, null)
+            manager.updateAppWidget(widgetId, views)
+        }
     }
 
     /**

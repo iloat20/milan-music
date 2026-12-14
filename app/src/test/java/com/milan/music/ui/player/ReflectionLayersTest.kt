@@ -38,13 +38,10 @@ class ReflectionLayersTest {
 
     @Test
     fun `the ladder keeps four stops and the mirror line is sharp`() {
-        // 每一级都是一次全屏离屏合成，半径 > 0 的那三层还要各自一次 `Modifier.blur`。
-        // 第 78 批曾收到 3 层（去掉 `2dp` 与 `22dp`），第 82 批因为**起点归零**必须把
-        // 清晰层也画出来（见 [DrawnLayers]），所以绘制层数回到 4 —— 但没有多一次模糊。
-        //
-        // 这条不写就守不住：加一级不会有任何编译或运行期提示，只有中低端机的掉帧会说
-        // 出来 —— 而那时已经找不到是哪次改动加的了。
-        assertEquals("阶梯 stop 数 = 绘制层数（清晰层也要画）", 4, BlurRamp.size)
+        // 剖面锚点 4 个（2026-12-10 起它们是渐进模糊的渐变 stop，不再是绘制层数）。
+        // 加一级不会有任何编译或运行期提示，而每一级都改变模糊分布 —— 只有真机
+        // 截图会说出来，而那时已经找不到是哪次改动加的了。
+        assertEquals("剖面锚点数", 4, BlurRamp.size)
         assertEquals(listOf(0f, 12f, 24f, 34f), BlurRamp.map { it.radius.value })
 
         // **封面侧不许再有过渡带**（用户 2026-10-27）：真正要守的是**阶梯起点**。
@@ -97,40 +94,75 @@ class ReflectionLayersTest {
     }
 
     @Test
-    fun `layer weights are a partition of unity`() {
-        // 整个方案的地基。只要它成立，过渡带里就不可能漏出底下的清晰封面（重影），
-        // 也不可能透出色场（暗带）—— 两个毛病都曾各自白送好几轮。
-        var y = BlurRamp.first().at - 40.dp
-        while (y <= height + 40.dp) {
-            val sum = BlurRamp.indices.sumOf { layerWeight(it, y).toDouble() }
-            assertEquals("Σw at $y", 1.0, sum, 1e-4)
-            y += 3.dp
+    fun `progressive stops follow the blur ramp profile`() {
+        // 2026-12-10 起倒影是"单层 + 连续半径渐变"：[BlurRamp] 剖面经 [progressiveStops]
+        // 换算成渐变锚点。每个锚点的半径必须等于剖面在该处的值 —— 换算错了，
+        // 画面糊度分布就和第 82~83 批校准的不一样。
+        for (bottom in listOf(128.dp, 160.dp, 200.dp, 400.dp)) {
+            val stops = progressiveStops(bottom)
+            for (stop in stops) {
+                if (stop.fraction == 0f) continue
+                val y = (stop.fraction * (CoverRamp + bottom).value) - CoverRamp.value
+                assertEquals(
+                    "bottom=$bottom fraction=${stop.fraction} 处半径应等于剖面值",
+                    blurAt(y.dp).value,
+                    stop.radius.value,
+                    0.5f,
+                )
+            }
         }
     }
 
     @Test
-    fun `no layer ever has a negative weight`() {
-        // 权重为负 = DstIn 的反向操作，画面会出现洞。数值上必须先守住。
-        var y = BlurRamp.first().at - 40.dp
-        while (y <= height + 40.dp) {
-            for (index in BlurRamp.indices) {
-                assertTrue("w[$index] at $y", layerWeight(index, y) >= 0f)
+    fun `progressive fractions climb from node top to node bottom`() {
+        // 库契约：stop 2..16 个、fraction 在 0..1、按 fraction 稳定排序。
+        // 这里再钉一层自己的：严格递增（同 fraction 会画出台阶）且首尾封口。
+        for (bottom in listOf(24.dp, 128.dp, 160.dp, 400.dp)) {
+            val stops = progressiveStops(bottom)
+            assertTrue("bottom=$bottom stop 数 ${stops.size} 低于库下限 2", stops.size in 2..16)
+            assertEquals("必须从节点顶（fraction 0）起", 0f, stops.first().fraction, 1e-4f)
+            assertEquals("必须到节点底（fraction 1）收", 1f, stops.last().fraction, 1e-4f)
+            for (i in 1 until stops.size) {
+                assertTrue(
+                    "bottom=$bottom fraction 必须严格递增：${stops[i - 1].fraction} -> ${stops[i].fraction}",
+                    stops[i].fraction > stops[i - 1].fraction,
+                )
             }
-            y += 3.dp
         }
     }
 
     @Test
-    fun `the cover is never touched by a blurred layer`() {
-        // 第 82 批的核心：封面侧（镜面线以上）只有清晰层，且权重恒为 1。
-        // 任何一层模糊层在这里拿到非 0 权重，封面就会被糊掉一块 —— 那就是用户
-        // 2026-10-27 说的"上面的一个条状模糊"。
-        for (y in listOf(-200.dp, -128.dp, -64.dp, -8.dp, -0.5.dp)) {
-            for (index in 1..BlurRamp.lastIndex) {
-                assertEquals("w[$index] 越界到封面侧 $y", 0f, layerWeight(index, y), 1e-4f)
+    fun `the bleed and the seam stay unblurred`() {
+        // 两个零半径点缺一不可：
+        //  · fraction 0 = 出血区顶 —— 糊了就会在封面上压出模糊带（第 82 批）；
+        //  · 镜面线 = 接缝 —— 两侧清晰度相等是缝不显形的唯一凭据，改成非零就是
+        //    一道清晰度断崖（第 54 批九轮返工的起点）。
+        for (bottom in listOf(128.dp, 200.dp)) {
+            val stops = progressiveStops(bottom)
+            val node = (CoverRamp + bottom).value
+            assertEquals("出血顶端必须零半径", 0.dp, stops.first().radius)
+            val seamFraction = CoverRamp.value / node
+            val seam = stops.first { it.fraction >= seamFraction - 1e-4f }
+            assertEquals("镜面线处必须零半径", 0.dp, seam.radius)
+            // 镜面线之前不许出现非零半径：出血区里任何糊度都会透过留空区压到封面上。
+            for (stop in stops) {
+                if (stop.fraction < seamFraction - 1e-4f) {
+                    assertEquals("出血区 ${stop.fraction} 处必须零半径", 0.dp, stop.radius)
+                }
             }
-            assertEquals("封面侧 $y 应全由清晰层承担", 1f, layerWeight(0, y), 1e-4f)
         }
+    }
+
+    @Test
+    fun `the radius climbs away from the seam quickly`() {
+        // 第 83 批（用户 2026-10-27："倒影顶端太清楚"）：剖面从 0 升起的距离是这里
+        // **唯一**能动的旋钮。升起太慢，镜下一大段是未模糊的真实镜像，封面底部那条
+        // 深色斜边被原样倒过来 —— "封面底部又复制了一份"；升起太快（把首级半径
+        // 提上去）就是清晰度断崖。守的是 8~20dp 这个带。
+        val handover = BlurRamp[1].at
+        assertTrue("剖面起升超过 20dp：${handover.value}", handover <= 20.dp)
+        assertTrue("剖面起升太慢，镜下没有真实镜像的过渡：${handover.value}", handover >= 8.dp)
+        assertEquals("镜面线处必须是真实镜像", 0.dp, BlurRamp[SeamStopIndex].radius)
     }
 
     @Test
@@ -138,57 +170,6 @@ class ReflectionLayersTest {
         // 阶梯起点 = 镜面线 = 0dp。大于 0 就是"封面底部又被糊了一段"，
         // 小于 0 就是过渡带压回封面上 —— 两个方向都红。
         assertEquals(0f, BlurRamp.first().at.value, 1e-4f)
-    }
-
-    @Test
-    fun `the mirror line is drawn by exactly the sharp layer`() {
-        // 镜面线上：清晰层满权重（它就是封面最后一行倒过来的那一行，与封面同内容），
-        // 所有模糊层为 0。接缝两侧因此是同一份内容、同一个清晰度 —— 不是调参调没的。
-        assertEquals(1f, layerWeight(0, 0.dp), 1e-4f)
-        for (index in 1..BlurRamp.lastIndex) {
-            assertEquals("w[$index] at seam", 0f, layerWeight(index, 0.dp), 1e-4f)
-        }
-    }
-
-    @Test
-    fun `the sharp layer must be drawn by the overlay`() {
-        // 第 82 批最容易踩空的一条：清晰层的权重以前由"不透明的封面本体"补上，
-        // 现在封面在镜面线就结束了 —— 叠层若不画它，镜面下方的覆盖率只剩
-        // `1 − Π(1−w_i)`：16dp 处 0.75、32dp 处直接归零，色场透出一条背景色带。
-        assertEquals("叠层必须含清晰层", 0, DrawnLayers.first())
-        assertEquals(BlurRamp.lastIndex, DrawnLayers.last)
-        assertTrue("每一级都要画", DrawnLayers.count() == BlurRamp.size)
-
-        // 缺了清晰层会掉多少：把两种画法的覆盖率算出来摆在这里。
-        // （级联 alpha 有个漂亮的性质：`Π(1−a_i) = w_0`，所以不画清晰层时覆盖率
-        // 恰好等于 `1 − w_0` —— 镜面线上直接是 0，也就是一条完全透明的缝。）
-        fun coverage(range: IntRange, y: Dp): Float {
-            var remaining = 1f
-            for (index in range) remaining *= (1f - cascadeAlpha(index, y))
-            return 1f - remaining
-        }
-        assertEquals("镜面线上只剩糊层 = 全透明", 0f, coverage(1..3, 0.dp), 1e-3f)
-        assertEquals("镜下 8dp 只补得上一半", 0.5f, coverage(1..3, 8.dp), 0.01f)
-        assertEquals("16dp 才追平", 1f, coverage(1..3, 16.dp), 0.01f)
-        assertEquals("画了清晰层就满", 1f, coverage(DrawnLayers, 16.dp), 1e-4f)
-    }
-
-    @Test
-    fun `the sharp layer hands the top of the reflection over quickly`() {
-        // 第 83 批（用户 2026-10-27："倒影顶端太清楚"）。清晰层半径是 0，所以它覆盖的
-        // 那一段倒影是**未经过任何模糊的真实镜像**：让位距离 32dp 时，镜下 8dp 处
-        // 84%、16dp 处 50%、24dp 处 16% 都是真的 —— 封面底部那条深色斜边被原样倒过来
-        // 摆在那儿，读起来就是"封面底部又复制了一份"。
-        //
-        // 这条守的是**上限**：让位距离长回去就红。绝不能靠"把首级半径提上去"来解决，
-        // 那会让镜面线两侧清晰度不等，出现一道清晰度断崖（第 54 批九轮返工的起点）。
-        val handover = BlurRamp[1].at
-        assertTrue("清晰层让位超过 20dp：${handover.value}", handover <= 20.dp)
-        assertTrue("清晰层太短，镜下没有真实镜像：${handover.value}", handover >= 8.dp)
-        assertEquals("镜面线处必须是真实镜像", 0.dp, BlurRamp[SeamStopIndex].radius)
-
-        assertEquals("镜下 8dp 还有一半是真实镜像", 0.5f, layerWeight(0, 8.dp), 0.02f)
-        assertEquals("镜下 16dp 已全部交给模糊层", 0f, layerWeight(0, 16.dp), 1e-4f)
     }
 
     @Test
@@ -229,114 +210,30 @@ class ReflectionLayersTest {
     }
 
     @Test
-    fun `the stacked layers reproduce the exact weighted average`() {
-        // 把 Compose 的合成过程照原样演一遍：按 [DrawnLayers] 的顺序（清晰 → 糊）
-        // 一层层"盖上去"，每层 alpha 取 [cascadeAlpha]。两条结论必须同时成立：
-        //
-        //  - 颜色等于**精确的加权平均** `Σ w_i·L_i`（不是近似，也不是重影）；
-        //  - 合成完的 alpha 恒为 1 —— 倒影下方不许透出色场。
-        //
-        // 第 82 批之前这两条都靠"封面不透明"顶着：过渡带压在封面上，缺的 alpha 由
-        // 封面补。封面侧归零之后没人补，只能靠归一化级联自己站住。
-        val layers = listOf(0.2f, 0.55f, 0.8f, 1f) // 四个任意"像素值"
-        for (y in listOf(0.dp, 4.dp, 16.dp, 24.dp, 32.dp, 56.dp, 100.dp, 160.dp, 260.dp)) {
-            var color = 0f
-            var alpha = 0f
-            for (index in DrawnLayers) {
-                val a = cascadeAlpha(index, y)
-                color = a * layers[index] + (1f - a) * color
-                alpha = a + (1f - a) * alpha
-            }
-            val expected = BlurRamp.indices
-                .sumOf { (layerWeight(it, y) * layers[it]).toDouble() }
-                .toFloat()
-            assertEquals("$y 处不是加权平均", expected, color, 1e-4f)
-            assertEquals("$y 处透底了", 1f, alpha, 1e-4f)
-        }
-    }
-
-    @Test
     fun `mask samples start at the top of the node and end at the page bottom`() {
-        for (index in DrawnLayers) {
-            val alphas = cascadeAlphas(index, height)
-            assertEquals("采样段数必须按节点高度定", maskSamplesFor(node()), alphas.size)
-            if (index == 0) {
-                // 清晰层：镜面线上满 α（它是倒影的第一行），第一个采样点不可能是 0。
-                assertEquals("w[0] at node top", 1f, alphas.first(), 1e-4f)
-            } else {
-                assertEquals("w[$index] at node top", 0f, alphas.first(), 1e-4f)
-            }
-        }
-        // 衰减不在这几层里 —— 它在父层，必须自己收干净。
+        // 衰减曲线是 fade 父层的 DstIn 遮罩：采样区间 = 出血 + 倒影（整个节点），
+        // 首尾必须收干净 —— 镜面线上满（半透明倒影会变成亮度台阶），页底归零。
         val fade = fadeAlphas(height)
+        assertEquals("衰减段数必须按节点高度定", maskSamplesFor(node()), fade.size)
         assertEquals("衰减在镜面线上必须满", 1f, fade.first(), 1e-4f)
         assertEquals("衰减在页底必须收干净", 0f, fade.last(), 1e-4f)
     }
 
     @Test
-    fun `the fade and the cascade share one sample range`() {
-        // 两条曲线画在**同一个** Box 上（fade 父层 + 各层自己的 mask），采样区间必须逐点
-        // 对齐，区间长度也必须等于节点高度。分头采样的后果 2026-10-27 第 85 批见过真机：
-        // 顶层 Box 只铺 `bottom` 高、包络却按 `bleed + bottom` 采，再加上图层的翻折轴在
-        // 自身 y = bleed 处，整块倒影被下推 34dp —— 镜下留出一条 **34.0dp 的空白带**
-        // （实测 std 22，正常倒影 60~80，宽度正好等于 `CoverRamp`）。
+    fun `the fade samples the same node the blur gradient spans`() {
+        // fade 遮罩与渐进模糊的 fraction 轴画在**同一个**节点（出血 + 倒影）上，
+        // 区间不一致就会错位：2026-10-27 第 85 批见过真机 —— 顶层 Box 只铺 `bottom`
+        // 高、包络却按 `bleed + bottom` 采，整块倒影被下推 34dp，镜下留出一条
+        // **34.0dp 的空白带**。
+        val node = node()
         val fade = fadeAlphas(height)
-        assertEquals("衰减段数必须按节点高度定", maskSamplesFor(node()), fade.size)
-        for (index in DrawnLayers) {
-            assertEquals(
-                "layer $index 与 fade 的采样段数必须相同",
-                fade.size,
-                cascadeAlphas(index, height).size,
-            )
-        }
-        // 出血区里衰减必须是满的：DstIn 一旦把出血裁掉，图层就被裁短、倒影同样下移。
+        assertEquals("衰减段数必须按节点高度定", maskSamplesFor(node), fade.size)
+        // 出血区里衰减必须是满的：DstIn 一旦把出血裁掉，图层被裁短、倒影同样下移。
         assertEquals("出血顶端衰减必须满", 1f, fade.first(), 1e-4f)
-        // 镜面线在节点内的位置是 `CoverRamp`（不是 0）：清晰层在那里必须满 α，
-        // 否则倒影顶端会先空一段再开始 —— 与"图层被下推"是同一种可见结果。
-        assertEquals(
-            "镜面线上的清晰层必须满 α",
-            1f,
-            sampleAt(cascadeAlphas(0, height), node(), CoverRamp),
-            1e-4f,
-        )
-    }
-
-    @Test
-    fun `sampling the envelope keeps the composite within two percent`() {
-        // 包络（级联 alpha）只能采样成多段线性渐变，采样步长 4dp。阶梯里最窄的一段
-        // （0 → 32dp）跨 32dp，步长超过它的一半就会顶出 2%（≈5/255）的台阶。
-        //
-        // 判的是**合成结果**，不是单层的 alpha：某一层的 alpha 会在它的权重刚归零
-        // 的那一刻从 1 跳到 0（它已经交棒给下一层），但那时它的权重也是 0，
-        // 采样误差乘上去只剩几百分之一 —— 单层上会红，画面上看不见。
-        val total = node()
-        val layers = listOf(0f, 0.35f, 0.7f, 1f)
-        for (yInt in 0..height.value.toInt()) {
-            val y = yInt.dp
-            var sampledColor = 0f
-            var sampledAlpha = 0f
-            for (index in DrawnLayers) {
-                val a = sampleAt(cascadeAlphas(index, height), total, y + CoverRamp)
-                sampledColor = a * layers[index] + (1f - a) * sampledColor
-                sampledAlpha = a + (1f - a) * sampledAlpha
-            }
-            val exact = BlurRamp.indices
-                .sumOf { (layerWeight(it, y) * layers[it]).toDouble() }
-                .toFloat()
-            assertEquals("$y 处采样后的颜色", exact, sampledColor, 0.02f)
-            assertEquals("$y 处采样后的不透明度", 1f, sampledAlpha, 0.02f)
-        }
-    }
-
-    @Test
-    fun `the reflection is opaque on every row below the mirror line`() {
-        // 第 82 批的底线：镜头下方每一行的覆盖率都必须是 1。少一分就透一分色场，
-        // 而那个位置的色场是 palette.bottom 与渐变 —— 透出来就是一条横向色带。
-        for (y in 0..height.value.toInt() step 1) {
-            var remaining = 1f
-            for (index in DrawnLayers) remaining *= (1f - cascadeAlpha(index, y.dp))
-            assertEquals("$y dp 处透底", 0f, remaining, 1e-4f)
-        }
+        // 渐进 stop 的 fraction 轴必须与同一个节点等长：首尾封口就是这条等式的投影。
+        val stops = progressiveStops(height)
+        assertEquals("stop 首端对齐节点顶", 0f, stops.first().fraction, 1e-4f)
+        assertEquals("stop 末端对齐节点底", 1f, stops.last().fraction, 1e-4f)
     }
 
     @Test
@@ -351,27 +248,36 @@ class ReflectionLayersTest {
     fun `the bleed covers exactly the largest blur radius`() {
         // 第 84 批（用户 2026-10-27「中间接缝为什么会黑色」）。
         //
-        // 叠层是 4 个离屏图层（`graphicsLayer(Offscreen)` + 三层 `Modifier.blur`），
-        // 它们的顶边如果正好压在镜面线上，边缘会掉 alpha —— 一侧是封面、一侧是倒影，
+        // 模糊图层（当年是 4 个离屏层，2026-12-10 起是单层）的顶边如果正好压在
+        // 镜面线上，边缘会掉 alpha —— 一侧是封面、一侧是倒影，
         // 缺口就成了一条横贯全宽的黑线。873×1920 真机实测：y 957~962 亮度 1~4，
         // 两侧 90~105，中心正落在镜面线（镜像对称扫描 y=959）；而第 54~81 批的旧版
         // 截图在同一位置是平滑过渡，**没有这条线** —— 因为那时顶边在封面上方 128dp。
         //
-        // 出血量必须 ≥ **最大**模糊半径：否则最糊那一层的模糊核仍然跨过镜面线，
+        // 出血量必须 ≥ **最大**模糊半径：否则最糊那档的模糊核仍然跨过镜面线，
         // 边缘衰减落在可见区里。这条等式就是"够不够"的唯一判据。
         val maxRadius = BlurRamp.maxOf { it.radius }
         assertEquals("出血必须正好是最大模糊半径", maxRadius.value, CoverRamp.value, 1e-4f)
         assertTrue("出血不能缩到最大半径以下", CoverRamp >= maxRadius)
 
-        // 出血区里不许有任何模糊层：那里留空，露出来的就是封面本体。
-        var y = -CoverRamp
-        while (y < 0.dp) {
-            for (index in 1..BlurRamp.lastIndex) {
-                assertEquals("w[$index] at $y 必须为 0", 0f, layerWeight(index, y), 1e-4f)
+        // 出血区里半径必须全程为 0：那里留空，露出来的就是封面本体。
+        // 渐进 stop 的 fraction 0 段就是这条约束的投影（见 `the bleed and the seam stay unblurred`）。
+        val seamFraction = CoverRamp.value / (CoverRamp + height).value
+        val stops = progressiveStops(height)
+        for (stop in stops) {
+            if (stop.fraction < seamFraction - 1e-4f) {
+                assertEquals("出血区 ${stop.fraction} 处必须零半径", 0.dp, stop.radius)
             }
-            assertEquals("清晰层横跨整段出血", 1f, layerWeight(0, y), 1e-4f)
-            y += 2.dp
         }
+    }
+
+    @Test
+    fun `uniform fallback stays modest on API 31 to 32`() {
+        // 渐进模糊要 API 33；31~32 用均匀模糊兜底（[UniformFallbackBlur]）。
+        // 半径必须在剖面范围之内：0 = 清晰镜像（"第二张封面"），超过最大半径 = 色斑。
+        val maxRadius = BlurRamp.maxOf { it.radius }
+        assertTrue("兜底半径必须为正", UniformFallbackBlur > 0.dp)
+        assertTrue("兜底半径不许超过剖面最大值", UniformFallbackBlur <= maxRadius)
     }
 
     @Test
@@ -589,13 +495,5 @@ class ReflectionLayersTest {
         assertTrue(canDrawBand(hasCover = true, hasMirror = true, sdkInt = 30))
         assertTrue(canDrawBand(hasCover = false, hasMirror = true, sdkInt = 30))
         assertFalse(canDrawBand(hasCover = false, hasMirror = false, sdkInt = 26))
-    }
-
-    /** 按 [alphas] 做分段线性插值，[yInNode] 是节点内坐标。 */
-    private fun sampleAt(alphas: FloatArray, total: Dp, yInNode: Dp): Float {
-        val t = (yInNode.value / total.value) * (alphas.size - 1)
-        val index = t.toInt().coerceIn(0, alphas.size - 2)
-        val f = t - index
-        return alphas[index] * (1f - f) + alphas[index + 1] * f
     }
 }

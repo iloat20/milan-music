@@ -14,10 +14,6 @@
     <string name="sort_date_added">最近添加</string>
     <string name="sort_duration">时长</string>
 
-    <!-- 页签 -->
-    <string name="tab_library">米兰</string>
-    <string name="tab_favorites">喜欢</string>
-
     <!-- 无障碍描述 -->
     <string name="cd_play">播放</string>
     <string name="cd_pause">暂停</string>
@@ -27,6 +23,13 @@
     <string name="cd_previous">上一首</string>
     <string name="cd_clear_search">清除</string>
     <string name="cd_sort">排序</string>
+    <string name="cd_search">搜索</string>
+    <string name="cd_open_player">打开播放页</string>
+
+    <!-- 系统媒体控件（Android 13+ 播放面板 / 通知里的动作）的文字标签。
+         与界面上的心形按钮共用同一套收藏数据，只是入口不同。 -->
+    <string name="session_favorite">收藏</string>
+    <string name="session_unfavorite">取消收藏</string>
 
     <!-- 进度条的无障碍描述："已播放 / 总时长"。分隔符不能写死在代码里：
          有的语言用别的间隔符，且这一行是 TalkBack 逐字读出来的。 -->
@@ -34,10 +37,10 @@
 
     <!-- 曲库状态 -->
     <string name="library_scanning_title">正在扫描音乐库</string>
+    <string name="library_rescanning">正在重新扫描曲库</string>
     <string name="library_scanning_body">首次启动需要读取设备上的音频文件，请稍候。</string>
     <string name="library_empty_title">这里还没有歌曲</string>
     <string name="library_empty_body">把音频文件放到手机的 Music 目录，或稍后重新扫描音乐库。</string>
-    <string name="library_rescanning">正在重新扫描曲库</string>
     <string name="library_root_title">音乐库</string>
     <string name="library_songs_title">歌曲</string>
     <string name="library_albums_title">专辑</string>

@@ -137,7 +137,11 @@ class ArtworkBitmapLoader(private val context: Context) : BitmapLoader {
             val bytes = retriever.embeddedPicture ?: return null
             decodeScaled(bytes)
         } finally {
-            runCatching { retriever.release() }
+            try {
+                retriever.release()
+            } catch (_: Exception) {
+                // A retriever that is already released throws; there is no caller to tell.
+            }
         }
     }
 

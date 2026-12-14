@@ -8,6 +8,7 @@ import com.milan.music.data.media.LibraryRevision
 import com.milan.music.data.media.MediaStoreRepository
 import com.milan.music.data.prefs.SettingsStore
 import com.milan.music.data.userdata.UserDataStore
+import com.milan.music.play.PlaybackEngine
 import com.milan.music.play.PlaybackSnapshotStore
 import com.milan.music.play.PlaybackStartGate
 import com.milan.music.play.PlaybackTrackIndex
@@ -32,9 +33,9 @@ class AppContainer(context: Context) {
      * itself still reaches the thread's uncaught handler and takes the process down.
      * Without a handler here every failure inside a `scope.launch` was an app crash,
      * while [com.milan.music.play.PlaybackService] — running the same kind of work —
-     * has always had one. The gap is reachable: a released
-     * [androidx.media3.session.MediaController] throws from every call, and several of
-     * those calls run in this scope's coroutines.
+     * has always had one. The gap is reachable: a call made off the player's thread
+     * throws from every player call, and several of those calls run in this scope's
+     * coroutines.
      */
     val scope = CoroutineScope(
         SupervisorJob() +
@@ -71,7 +72,16 @@ class AppContainer(context: Context) {
      * to resolve `MediaItem` metadata on demand.
      */
     val trackIndex = PlaybackTrackIndex()
-    val player = PlayerController(appContext, scope, trackIndex)
+
+    /**
+     * 播放器本体，归进程。
+     *
+     * 不放在 Service 里是这次整修的核心：见 [com.milan.music.play.PlaybackEngine]
+     * 的 KDoc。播放器先于任何界面、任何服务存在，于是"点歌要出声"不再依赖
+     * "服务能不能起来"。
+     */
+    val playback = PlaybackEngine(appContext)
+    val player = PlayerController(appContext, scope, trackIndex, playback)
 
     private companion object {
         const val TAG = "AppContainer"

@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  通知栏（状态栏）小图标：沿用 ic_launcher_monochrome.xml 的「唱片环 + 中心点」母题，
+  但在 24dp 画板上**重新定标**半径（外环 r=8、内孔 r=5、中心点 r=2），不是把 108dp
+  画板按 24/108 等比缩小 —— 等比换来的环只有约 2.2dp 宽、中心点约 1.3dp，在状态栏
+  的实际渲染尺寸下会糊成一团；小尺寸必须相对加粗（环 3dp、点 4dp）才立得住。
+
+  状态栏小图标只能靠 alpha 通道呈现：系统会按机型决定是否给它加 tint，
+  因此这里不得使用彩色、渐变或阴影——任何不透明颜色都会被系统统一覆盖成
+  单色剪影，彩色部分反而会糊成一块脏斑。环与孔之间的镂空由 evenOdd 表达，
+  不是靠背景色衬出来的。
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M12,4 A8,8 0 1,0 12,20 A8,8 0 1,0 12,4 Z M12,7 A5,5 0 1,0 12,17 A5,5 0 1,0 12,7 Z M12,10 A2,2 0 1,0 12,14 A2,2 0 1,0 12,10 Z" />
+</vector>

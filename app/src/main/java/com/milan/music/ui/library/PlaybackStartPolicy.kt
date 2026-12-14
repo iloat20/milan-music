@@ -11,15 +11,21 @@ internal data class PlaybackStartDecision(
  * A widget play tap is a one-shot command, not a mode. Once its id has been handled,
  * later library refreshes must not repeat it — otherwise a user pause is undone by
  * the next scan.
+ *
+ * [resumed] is a hard gate, not a preference. The library scan finishes on its own
+ * schedule and may complete while the app is in the background; starting audio there
+ * is both surprising and, under Android 17's background-audio hardening, silent. The
+ * request is therefore left unconsumed and re-evaluated when the screen comes back.
  */
 internal fun decidePlaybackStart(
     playRequest: Long,
     handledPlayRequest: Long,
     autoStarted: Boolean,
+    resumed: Boolean = true,
 ): PlaybackStartDecision {
     val explicit = playRequest > handledPlayRequest
     return PlaybackStartDecision(
-        proceed = !autoStarted || explicit,
+        proceed = resumed && (!autoStarted || explicit),
         explicitPlay = explicit,
     )
 }

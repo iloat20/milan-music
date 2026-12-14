@@ -1,15 +1,13 @@
 package com.milan.music.play
 
-import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
 import android.util.Log
-import androidx.core.content.ContextCompat
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
-import androidx.media3.session.MediaController
-import androidx.media3.session.SessionToken
-import com.google.common.util.concurrent.ListenableFuture
 import com.milan.music.data.model.Track
+import com.milan.music.diag.SessionTrace
 import com.milan.music.widget.MusicWidgetProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -49,62 +47,55 @@ data class PlaybackProgress(
 )
 
 /**
- * Whether leaving the UI may detach from the session.
+ * Compose 与进程级播放器（[PlaybackEngine]）之间的唯一入口。
  *
- * A queued action is not visible in [PlayerUiState.queueSize] until the controller
- * binds. Releasing during that window clears the action and cancels the connection,
- * which permanently loses the startup request.
- */
-internal fun shouldReleaseOnUiStopped(queueSize: Int, pendingActionCount: Int): Boolean =
-    queueSize == 0 && pendingActionCount == 0
-
-/**
- * Thin Compose-facing wrapper around a [MediaController] bound to [PlaybackService].
+ * ## 这层为什么这么薄
  *
- * All controller calls must run on the main thread, therefore the injected scope
- * uses `Dispatchers.Main` and the connection callback is dispatched through the
- * main executor.
+ * 它不再"连接"任何东西。播放器在 `AppContainer` 里随进程建好，界面拿到的每一次
+ * 调用都是一次同步方法调用 —— 点一首歌就是 `setMediaItems` 加 `play()`，中间没有
+ * 绑定、没有握手、没有等待。
+ *
+ * 之前的版本把播放器放在 `PlaybackService` 里，用 `MediaController` 连过去，
+ * 于是三件与播放无关的事变成了播放的前提：服务能不能在后台被启动、会话握手成不
+ * 成功、绑定还在不在。三者任一失败，用户看到的都是同一句话——"点了没反应"，
+ * 而失败点全在另一条调用链上。
+ *
+ * `PlaybackService` 仍然存在，但它是**由播放状态驱动**的：出声之后由
+ * [ensureSessionHost] 尽力拉起，它负责通知栏、锁屏、蓝牙和前台保活。它起不来只丢
+ * 通知，不丢声音。
+ *
+ * 所有调用都在主线程；注入的 scope 用 `Dispatchers.Main`。
  */
 class PlayerController(
     private val context: Context,
     private val scope: CoroutineScope,
     /**
-     * Shared with [PlaybackService]: the queue is handed to the session as bare
-     * `mediaId` + `uri` items, and the session rebuilds their metadata from here.
-     * See [PlaybackTrackIndex] for why.
+     * 队列以裸 `mediaId` + `uri` 交给播放器，元数据按需从这里重建。
+     * 参见 [PlaybackTrackIndex]。
      */
     private val trackIndex: PlaybackTrackIndex,
+    private val engine: PlaybackEngine,
 ) {
 
-    private var controller: MediaController? = null
-    private var connection: ListenableFuture<MediaController>? = null
+    /**
+     * 进程里那台播放器。永远非 null —— 它比这个对象更早建好，也比它活得更久。
+     */
+    private val controller: Player get() = engine.player
+
     private var progressJob: Job? = null
-
-    /**
-     * Requests that arrived before the controller finished connecting, in arrival
-     * order.
-     *
-     * A single slot used to hold them, which silently dropped the earlier request:
-     * a widget tap that starts a queue and a row tap landing inside the same connect
-     * window left only the second one, with nothing in the log. The queue replays
-     * them in order instead — a `playQueue` followed by a `togglePlayPause` ends up
-     * exactly where the user left it.
-     */
-    private val pendingActions = ArrayDeque<() -> Unit>()
     private var lastWidgetSnapshot: Pair<Long?, Boolean>? = null
-
-    /**
-     * Guards the connect callback against a [release] that happened while the
-     * controller was still being built. The completion of the future and the
-     * dispatch of its listener are two separate main-thread messages, so a
-     * lifecycle callback can be queued between them; without this token the
-     * callback would install a controller that [release] already released, and
-     * [connect] would then short-circuit on `controller != null` forever.
-     */
-    private var connectEpoch = 0
 
     private val _state = MutableStateFlow(PlayerUiState())
     val state: StateFlow<PlayerUiState> = _state.asStateFlow()
+
+    /**
+     * 最近一次播放器操作失败的原因，给界面当"为什么没有声音"的说明用。
+     *
+     * 现在只有播放器自己抛错才会写这里。正常路径上它始终为空：没有连接、没有
+     * 超时、没有"被会话拒绝"这一类状态了。
+     */
+    private val _sessionError = MutableStateFlow<String?>(null)
+    val sessionError: StateFlow<String?> = _sessionError.asStateFlow()
 
     private val _progress = MutableStateFlow(PlaybackProgress())
     val progress: StateFlow<PlaybackProgress> = _progress.asStateFlow()
@@ -122,190 +113,123 @@ class PlayerController(
      */
     private var progressObserved = false
 
+    /** 已经请求过拉起承载会话的服务，避免每次操作都发一次 startService。 */
+    private var sessionHostRequested = false
+
+
+    private val listener = object : Player.Listener {
+        override fun onEvents(player: Player, events: Player.Events) {
+            refresh()
+            // The progress ticker only has work to do while playback advances. It
+            // used to run for the whole session, so a paused or backgrounded player
+            // still woke the main thread twice a second forever.
+            if (events.contains(Player.EVENT_IS_PLAYING_CHANGED)) {
+                if (player.isPlaying) {
+                    startProgressLoop()
+                    // 真正出声之后才需要系统控件，这也是唯一该拉起服务的时机。
+                    ensureSessionHost()
+                } else {
+                    stopProgressLoop()
+                    // 暂停后系统会回收只挂着暂停队列的媒体服务，标记跟着作废：
+                    // 下一次开播要能重新把它拉起来，否则通知栏再也不出现。
+                    sessionHostRequested = false
+                }
+            }
+        }
+
+        override fun onPlayerError(error: PlaybackException) {
+            Log.e(TAG, "player error", error)
+            _sessionError.value = describe(error)
+        }
+    }
     init {
         // Main.immediate: the first emission (0 collectors) settles before the
         // constructor returns, so no ticker can start before this gate is known.
         scope.launch {
             _progress.subscriptionCount.collect { count ->
                 progressObserved = count > 0
-                // Same released-controller hazard as everywhere else, except that this
-                // collector must never die: it is the only thing that starts the ticker
-                // again after the player sheet is reopened. Swallowing the read is safe
-                // because `onDisconnected` does the actual teardown.
-                val playing = runCatching { controller?.isPlaying == true }.getOrDefault(false)
-                if (progressObserved && playing) {
+                // This collector must never die: it is the only thing that starts the
+                // ticker again after the player sheet is reopened.
+                if (progressObserved && controller.isPlaying) {
                     startProgressLoop()
                 } else {
                     stopProgressLoop()
+                    // 暂停后系统会回收只挂着暂停队列的媒体服务，标记跟着作废：
+                    // 下一次开播要能重新把它拉起来，否则通知栏再也不出现。
+                    sessionHostRequested = false
                 }
             }
         }
+        controller.addListener(listener)
     }
 
-    private val listener = object : Player.Listener {
-        override fun onEvents(player: Player, events: Player.Events) {
-            refresh()
-            // The progress ticker only has work to do while playback advances. It
-            // used to run from connect() to release(), so a paused or backgrounded
-            // player still woke the main thread twice a second forever.
-            if (events.contains(Player.EVENT_IS_PLAYING_CHANGED)) {
-                if (player.isPlaying) startProgressLoop() else stopProgressLoop()
+    /**
+     * 拉起承载 `MediaSession` 的服务。**尽力而为**。
+     *
+     * 播放不依赖它：声音来自进程里的播放器。它只负责通知栏、锁屏、蓝牙和前台
+     * 保活。后台调用会被系统拒绝（`BackgroundServiceStartNotAllowedException`），
+     * 那就把标记复位，等下一次用户操作再试 —— 这条路上不会再出现"因为服务没起来
+     * 所以没声音"。
+     */
+    private fun ensureSessionHost() {
+        if (sessionHostRequested) return
+        sessionHostRequested = true
+        SessionTrace.record(context, "client start service")
+        runCatching { context.startService(Intent(context, PlaybackService::class.java)) }
+            .onFailure { error ->
+                sessionHostRequested = false
+                Log.w(TAG, "start playback service failed", error)
+                SessionTrace.record(context, "start service failed ${describe(error)}")
             }
+    }
+    /** 给界面看的一句失败原因：类名 + message，足够定位，也不至于太长。 */
+    private fun describe(error: Throwable): String {
+        val message = error.message?.take(120).orEmpty()
+        return if (message.isEmpty()) {
+            error.javaClass.simpleName
+        } else {
+            "${error.javaClass.simpleName}: $message"
         }
     }
 
     /**
-     * The session went away: the service was killed, unbound, or stopped by the user.
+     * 界面回到前台的入口。
      *
-     * media3 releases the controller itself in that case, so [controller] must stop
-     * pointing at it. Every call on a released controller throws `IllegalStateException`
-     * from `checkNotReleased()` — on the main thread, with no try/catch above it, so a
-     * low-memory kill of the service followed by a tap on the mini player was enough to
-     * take the process down.
+     * 会话宿主服务可能已经被系统回收（后台内存压力、前台服务超时），而控制器
+     * 这边不一定知道：`sessionHostRequested` 还是 true，于是再也没有 startService，
+     * 通知栏和锁屏就一直空着。回到前台时强制重发一次——服务已经在跑时这是空操作。
      *
-     * Nothing is reconnected here: the queue lives in the service, so a fresh session
-     * starts empty. The next user action binds again through the `pendingActions` path
-     * in [togglePlayPause] / [play], and the cleared state is the honest description of
-     * "nothing is playing".
+     * 没有队列就没有东西要展示，不拉起一个空会话。
      */
-    private val sessionListener = object : MediaController.Listener {
-        override fun onDisconnected(controller: MediaController) {
-            Log.i(TAG, "session disconnected; detaching from playback service")
-            detachSession()
-        }
+    fun onUiStarted() {
+        if (_state.value.queueSize <= 0) return
+        sessionHostRequested = false
+        ensureSessionHost()
     }
 
-    fun connect() {
-        if (controller != null || connection != null) return
-
-        val epoch = ++connectEpoch
-        val token = SessionToken(
-            context,
-            ComponentName(context, PlaybackService::class.java),
-        )
-        val future = MediaController.Builder(context, token)
-            .setListener(sessionListener)
-            .buildAsync()
-        connection = future
-
-        future.addListener(
-            {
-                // release() ran after this connect started: the future has been
-                // cancelled or its controller released already. Do not install it.
-                if (epoch != connectEpoch) {
-                    runCatching { future.get().release() }
-                    return@addListener
-                }
-                // Explicit try/catch instead of runCatching: this body makes a dozen
-                // calls into Media3, and collapsing them into one Throwable says
-                // nothing about which one failed. The catch stays broad on purpose —
-                // anything escaping a main-executor listener takes the process down.
-                try {
-                    future.get().also { mediaController ->
-                        controller = mediaController
-                        // The future is complete; keeping it would make
-                        // release() release the same instance twice.
-                        connection = null
-                        mediaController.addListener(listener)
-                        refresh()
-                        if (mediaController.isPlaying) startProgressLoop()
-                        // Replay in request order. Each action sees a non-null
-                        // controller, so none of them can enqueue again. One failure
-                        // must not swallow the actions behind it.
-                        while (pendingActions.isNotEmpty()) {
-                            runCatching { pendingActions.removeFirst().invoke() }
-                                .onFailure { Log.w(TAG, "queued player action failed", it) }
-                        }
-                    }
-                } catch (e: Exception) {
-                    // Includes the case where release() cancelled the future while it
-                    // was still connecting; there is no controller to install then.
-                    Log.w(TAG, "session connect failed", e)
-                    connection = null
-                }
-            },
-            ContextCompat.getMainExecutor(context),
-        )
-    }
-
-    /**
-     * Detaches from the playback service and clears the playback state.
-     *
-     * Only call this when nothing has to be preserved: the queue lives in
-     * [PlaybackService], so releasing with a queue loaded drops the resume path
-     * (see [onUiStopped]). When there is nothing bound the call is a no-op.
-     */
-    fun release() {
-        val mediaController = controller
-        val future = connection
-        if (mediaController == null && future == null) return
-        Log.d(TAG, "release: detaching from playback service (queue=${_state.value.queueSize})")
-        detachSession()
-        // [trackIndex] is deliberately not cleared: with a queue still loaded in the
-        // session, the notification keeps resolving metadata for it. It is replaced
-        // wholesale by the next playQueue().
-        //
-        // Both calls below can throw when the session died first: media3 has released
-        // the controller already and the `onDisconnected` callback may still be in
-        // flight. Tearing down is best effort, never a reason to take the process down.
-        mediaController?.let { detached ->
-            runCatching { detached.removeListener(listener) }
-                .onFailure { Log.w(TAG, "removeListener on a lost session", it) }
-            runCatching { detached.release() }
-                .onFailure { Log.w(TAG, "release on a lost session", it) }
-        }
-        future?.let { pending ->
-            runCatching { MediaController.releaseFuture(pending) }
-                .onFailure { Log.w(TAG, "releaseFuture on a lost session", it) }
-        }
-    }
-
-    /**
-     * Drops every reference to the session and republishes an empty state.
-     *
-     * Shared by [release] (we chose to detach) and [sessionListener] (the session died
-     * under us) because `controller == null` is the only state [connect] will bind from,
-     * and both paths have to reach it identically.
-     *
-     * Pending actions are dropped too: they were addressed to the session that no longer
-     * exists, and replaying them into a fresh, empty one would carry out commands the
-     * user issued against a different queue. [lastWidgetSnapshot] is cleared so a later
-     * connect still pushes a widget update for the same track.
-     */
-    private fun detachSession() {
-        // Invalidate any in-flight connect: its callback must not install a controller
-        // after this point (see [connectEpoch]).
-        connectEpoch++
-        progressJob?.cancel()
-        progressJob = null
-        pendingActions.clear()
-        controller = null
-        connection = null
+    /** 没有队列在播时，承载会话的服务就没有存在的意义。 */
+    private fun stopServiceIfIdle() {
+        if (_state.value.queueSize > 0) return
+        sessionHostRequested = false
+        // 下一次同一首歌再入队时要重新推一次小组件，不能因为 dedupe 键相同而跳过。
         lastWidgetSnapshot = null
-        _state.value = PlayerUiState()
-        _progress.value = PlaybackProgress()
+        runCatching { context.stopService(Intent(context, PlaybackService::class.java)) }
+            .onFailure { Log.w(TAG, "stopService failed", it) }
     }
 
     /**
-     * Runs [block] against the live controller, treating a released one as a lost session.
+     * Runs [block] against the player.
      *
-     * [sessionListener] arrives as an ordinary main-thread message, so a tap that lands
-     * between the session dying and that message being dispatched still sees a non-null
-     * field and hits `checkNotReleased()`. Catching here keeps that window from reaching
-     * the uncaught exception handler; anything else that raises `IllegalStateException`
-     * (a call made off the main thread) is logged at error level instead of swallowed.
-     *
-     * @return whether the call ran, so callers can skip publishing a result that no
-     * session produced.
+     * 播放器是进程级的、永不释放，所以这里唯一可达的失败是"在主线程之外调用"
+     * （ExoPlayer 自己的线程断言抛 `IllegalStateException`）。接住它，免得一次写错
+     * 线程的调用带走进程；按 error 记，不静默。
      */
-    private fun sessionCall(action: String, block: (MediaController) -> Unit): Boolean {
-        val mediaController = controller ?: return false
+    private fun playerCall(action: String, block: (Player) -> Unit): Boolean {
         return try {
-            block(mediaController)
+            block(controller)
             true
         } catch (e: IllegalStateException) {
-            Log.e(TAG, "$action failed on a released controller; detaching", e)
-            detachSession()
+            Log.e(TAG, "$action failed on the player", e)
             false
         }
     }
@@ -313,34 +237,24 @@ class PlayerController(
     /**
      * Called when the last UI leaves the foreground.
      *
-     * A [MediaController] is a *bound client*, and Android keeps a service alive as
-     * long as any client stays bound — media3's own `stopSelf()` (in
-     * `MediaSessionService.onTaskRemoved`) cannot destroy it on its own.
+     * 这里**不摘监听器**。控制器和播放器一样归进程；摘掉之后没有任何路径会把它装
+     * 回来——用户再进来时 `playQueue` 只 publish 一次，之后的切歌、播/停都不再更新
+     * 界面，迷你播放器会停在上一首。监听器不是可回收资源，它属于这个对象。
      *
-     * With a queue loaded the binding stays on purpose: the session state lives in
-     * the service, so releasing the client would also throw away a paused queue and
-     * the notification's resume path.
+     * 队列为空就停掉承载会话的服务：以前服务活着是因为有客户端绑着它，现在没有绑定
+     * 这层了，不停就会留一台空转的播放器（通知栏还挂着一条空会话）。
+     *
+     * With a queue loaded the service stays on purpose: the queue lives in the player, so
+     * stopping it would throw away a paused queue and the notification's resume path.
      *
      * That is the normal case, not the exception. [com.milan.music.ui.library.HomeScreen]
      * starts playback as soon as the library loads, so `queueSize` is non-zero on
      * essentially every launch that has audio permission, and the service lives for
      * as long as the process does. That is the price of "opening the app starts the
-     * music", not an oversight — and it is why an earlier comment here, which
-     * described a release path for the ordinary launch, was wrong: the ordinary
-     * launch never reaches this branch.
-     *
-     * The branch below is still correct for what remains: a process that goes to the
-     * background without ever playing (no permission, empty library). It is reached
-     * with `controller == null`, where [release] is already a no-op, so the condition
-     * guards the invariant rather than producing an effect. It stays because the
-     * invariant is what makes [release] safe to call from anywhere later.
-     *
-     * Pending actions are the exception: during the connect window the queue is not
-     * visible in [PlayerUiState] yet, so releasing on `queueSize == 0` would cancel
-     * the startup command and the connection that was about to execute it.
+     * music", not an oversight.
      */
     fun onUiStopped() {
-        if (shouldReleaseOnUiStopped(_state.value.queueSize, pendingActions.size)) release()
+        stopServiceIfIdle()
     }
 
     /**
@@ -363,20 +277,15 @@ class PlayerController(
         autoPlay: Boolean = true,
     ) {
         if (tracks.isEmpty()) return
-        if (controller == null) {
-            pendingActions.addLast {
-                playQueue(tracks, startIndex, startPositionMs, shuffle, repeatMode, autoPlay)
-            }
-            connect()
-            return
-        }
+        // 新的队列就是新的一次尝试：上一次的失败原因不再代表现在。
+        _sessionError.value = null
         val index = startIndex.coerceIn(0, tracks.lastIndex)
-        // Written before the queue reaches the session: onAddMediaItems resolves
-        // against this map, and setMediaItems is asynchronous, so a later write can
-        // race an earlier resolution.
+        // The UI resolves the playing track and its neighbours through this map, so it
+        // is replaced before the queue lands: a listener callback fired by
+        // `setMediaItems` must never read the previous library's ids.
         trackIndex.replace(tracks)
         val items = tracks.map { it.toMediaItem() }
-        sessionCall("playQueue") { mediaController ->
+        playerCall("playQueue") { mediaController ->
             mediaController.setMediaItems(items, index, startPositionMs.coerceAtLeast(0L))
             // Playback always starts in shuffle mode; the user can still turn it off
             // from the player screen.
@@ -395,14 +304,7 @@ class PlayerController(
     }
 
     fun togglePlayPause() {
-        if (controller == null) {
-            // Triggered from the widget before the session is bound: queue the action
-            // and let the connection callback replay it.
-            pendingActions.addLast { togglePlayPause() }
-            connect()
-            return
-        }
-        sessionCall("togglePlayPause") { mediaController ->
+        playerCall("togglePlayPause") { mediaController ->
             if (mediaController.isPlaying) {
                 mediaController.pause()
             } else {
@@ -422,12 +324,7 @@ class PlayerController(
      * toggle would pause if the snapshot restore had already started playback.
      */
     fun play() {
-        if (controller == null) {
-            pendingActions.addLast { play() }
-            connect()
-            return
-        }
-        sessionCall("play") { mediaController ->
+        playerCall("play") { mediaController ->
             if (mediaController.playbackState == Player.STATE_IDLE) {
                 mediaController.prepare()
             }
@@ -437,28 +334,31 @@ class PlayerController(
     }
 
     fun next() {
-        if (controller == null) return
-        sessionCall("next") { mediaController ->
-            when {
-                mediaController.hasNextMediaItem() -> mediaController.seekToNextMediaItem()
-                mediaController.mediaItemCount > 0 -> mediaController.seekTo(0, 0L)
-                else -> return@sessionCall
+        playerCall("next") { player ->
+            when (nextMove(player.hasNextMediaItem(), player.mediaItemCount)) {
+                NextMove.NEXT -> {
+                    player.seekToNextMediaItem()
+                    resumeIfPaused(player)
+                }
+                // 队列到头：回到第一首，并且和"下一首"一样进入播放状态。
+                NextMove.WRAP_TO_FIRST -> {
+                    player.seekTo(0, 0L)
+                    resumeIfPaused(player)
+                }
+                NextMove.NONE -> Unit
             }
-            resumeIfPaused(mediaController)
         }
     }
 
     fun previous() {
-        if (controller == null) return
-        sessionCall("previous") { mediaController ->
-            if (mediaController.currentPosition > RESUME_POSITION_MS) {
+        playerCall("previous") { player ->
+            when (previousMove(player.currentPosition, player.hasPreviousMediaItem())) {
                 // 只是回到当前曲的开头，不是换曲意图，播放状态保持原样。
-                mediaController.seekTo(0L)
-            } else if (mediaController.hasPreviousMediaItem()) {
-                mediaController.seekToPreviousMediaItem()
-                resumeIfPaused(mediaController)
-            } else {
-                mediaController.seekTo(0L)
+                PreviousMove.RESTART_CURRENT -> player.seekTo(0L)
+                PreviousMove.PREVIOUS_ITEM -> {
+                    player.seekToPreviousMediaItem()
+                    resumeIfPaused(player)
+                }
             }
         }
     }
@@ -471,14 +371,12 @@ class PlayerController(
      * showed. The transport button keeps the standard 3-second behaviour.
      */
     fun skipToPrevious() {
-        if (controller == null) return
-        sessionCall("skipToPrevious") { mediaController ->
-            if (mediaController.hasPreviousMediaItem()) {
-                mediaController.seekToPreviousMediaItem()
-            } else {
-                mediaController.seekTo(0L)
+        playerCall("skipToPrevious") { player ->
+            when (skipPreviousMove(player.hasPreviousMediaItem())) {
+                PreviousMove.PREVIOUS_ITEM -> player.seekToPreviousMediaItem()
+                PreviousMove.RESTART_CURRENT -> player.seekTo(0L)
             }
-            resumeIfPaused(mediaController)
+            resumeIfPaused(player)
         }
     }
 
@@ -490,7 +388,7 @@ class PlayerController(
      * 都不动播放状态，因为那不是换曲意图。判断用 `playWhenReady` 而不是
      * `isPlaying`：缓冲期间 `isPlaying` 也会是 false，那样会重复发 `play()`。
      */
-    private fun resumeIfPaused(mediaController: MediaController) {
+    private fun resumeIfPaused(mediaController: Player) {
         if (mediaController.playWhenReady) return
         if (mediaController.playbackState == Player.STATE_IDLE) {
             mediaController.prepare()
@@ -501,19 +399,19 @@ class PlayerController(
     fun seekTo(positionMs: Long) {
         val clamped = positionMs.coerceAtLeast(0L)
         // Publishing the position is only meaningful if the session took it: after a
-        // lost session [detachSession] already reset the flow to empty, and writing the
+        // teardown already reset the flow to empty, and writing the
         // seek target there would describe a playback that no longer exists.
-        if (sessionCall("seekTo") { it.seekTo(clamped) }) {
+        if (playerCall("seekTo") { it.seekTo(clamped) }) {
             _progress.update { it.copy(positionMs = clamped) }
         }
     }
 
     private fun refresh() {
-        sessionCall("refresh") { mediaController -> publishState(mediaController) }
+        playerCall("refresh") { mediaController -> publishState(mediaController) }
     }
 
     /** Fills [state] and [progress] from a controller known to be live. */
-    private fun publishState(mediaController: MediaController) {
+    private fun publishState(mediaController: Player) {
         val mediaItem = mediaController.currentMediaItem
         // Shuffle reorders the playback sequence, so `currentMediaItemIndex` is a
         // position in the shuffled order — it is **not** an index into the list that
@@ -587,12 +485,16 @@ class PlayerController(
      * is sent only when the current track or the playing flag actually changes —
      * seeks, buffer transitions and metadata refreshes no longer reach the launcher.
      */
-    private fun maybeRefreshWidget(mediaController: MediaController) {
+    private fun maybeRefreshWidget(mediaController: Player) {
         val snapshot = mediaController.currentMediaItem?.mediaId?.toLongOrNull() to
             mediaController.isPlaying
         if (snapshot == lastWidgetSnapshot) return
         lastWidgetSnapshot = snapshot
-        runCatching { MusicWidgetProvider.refresh(context) }
+        try {
+            MusicWidgetProvider.refresh(context)
+        } catch (_: Exception) {
+            // The widget is a mirror; a failed refresh must not touch playback.
+        }
     }
 
     /**
@@ -606,18 +508,16 @@ class PlayerController(
         if (progressJob?.isActive == true) return
         progressJob = scope.launch {
             while (isActive) {
-                val mediaController = controller ?: break
-                // The session can die between two ticks; `onDisconnected` does the
-                // teardown, this loop only has to stop instead of throwing out of a
-                // coroutine the app scope would have to catch.
+                // 主线程可能在这两次 tick 之间动过播放器；线程断言失败就停表，不让
+                // 异常从 app scope 的协程里抛出去。
                 val next = try {
-                    if (!mediaController.isPlaying) break
+                    if (!controller.isPlaying) break
                     PlaybackProgress(
-                        positionMs = mediaController.currentPosition.coerceAtLeast(0L),
-                        durationMs = mediaController.duration.coerceAtLeast(0L),
+                        positionMs = controller.currentPosition.coerceAtLeast(0L),
+                        durationMs = controller.duration.coerceAtLeast(0L),
                     )
                 } catch (e: IllegalStateException) {
-                    Log.d(TAG, "progress loop stopped: session gone", e)
+                    Log.d(TAG, "progress loop stopped", e)
                     break
                 }
                 _progress.value = next
@@ -631,7 +531,7 @@ class PlayerController(
         progressJob = null
         // The final position after a pause or a stop still has to reach the UI;
         // `refresh()` in the same event pass covers it when the player reports one.
-        sessionCall("stopProgressLoop") { mediaController ->
+        playerCall("stopProgressLoop") { mediaController ->
             _progress.update { current ->
                 PlaybackProgress(
                     positionMs = mediaController.currentPosition.coerceAtLeast(0L),
@@ -642,30 +542,25 @@ class PlayerController(
     }
 
     /**
-     * A queue entry carries identity and location only — no [MediaMetadata].
+     * 队列项 = 身份 + 位置 + 元数据。
      *
-     * The metadata (title, artist, album, artwork URI) is rebuilt by
-     * [PlaybackService]'s `MediaSession.Callback.onAddMediaItems` from
-     * [PlaybackTrackIndex]. Attaching it here instead meant every tap on a row built
-     * one `MediaMetadata` per track in the library — three strings and a `Uri` each —
-     * for every item except the handful the session actually displays. Those objects
-     * were then written into a Parcel and read back, so the cost was paid twice, on
-     * the main thread, before the first sample of the tapped track was requested.
+     * 元数据必须自己挂：这里直接对播放器 `setMediaItems`，绕过了
+     * `MediaSession.Callback.onAddMediaItems`，会话不会再替我们补一次；挂上了才有
+     * 通知栏的标题、锁屏信息和封面。
      *
-     * The artwork URI the session publishes is the audio item itself, not the retired
-     * `content://media/external/audio/albumart/<id>` provider (deprecated in API 29
-     * and unreliable above it). [ArtworkBitmapLoader] resolves it through
-     * `ContentResolver.loadThumbnail`, which returns the embedded picture — the same
-     * path the in-app artwork loader already uses.
+     * 封面 URI 用音频文件本身，不是已废弃的
+     * `content://media/external/audio/albumart/<id>`（API 29 起弃用、之后不可靠）。
+     * [ArtworkBitmapLoader] 用 `ContentResolver.loadThumbnail` 取内嵌图片，和 App 内
+     * 的封面加载走同一条路。
      */
     private fun Track.toMediaItem(): MediaItem = MediaItem.Builder()
         .setMediaId(id.toString())
         .setUri(uri)
+        .setMediaMetadata(toMediaMetadata(context))
         .build()
 
     companion object {
         private const val TAG = "PlayerController"
-        private const val RESUME_POSITION_MS = 3_000L
         private const val PROGRESS_INTERVAL_MS = 500L
     }
 }

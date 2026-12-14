@@ -71,6 +71,7 @@ fun MiniPlayer(
             // 等比缩小在这张卡片上读成"卡片退后了"，非等比才读成"被按下去"。
             .noRippleClickable(
                 role = Role.Button,
+                onClickLabel = stringResource(R.string.cd_open_player),
                 pressScale = MilanMotion.PressSquashScaleX,
                 pressScaleY = MilanMotion.PressSquashScaleY,
                 onClick = onClick,

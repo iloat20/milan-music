@@ -30,6 +30,9 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -37,12 +40,15 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -55,8 +61,11 @@ import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.MaterialShapes
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.toShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -65,6 +74,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -77,26 +87,32 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.edit
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.milan.music.R
 import com.milan.music.data.model.SortMode
 import com.milan.music.data.model.Track
 import com.milan.music.di.AppContainer
+import com.milan.music.diag.SessionTrace
 import com.milan.music.ui.components.MiniPlayer
 import com.milan.music.ui.components.SearchGlyph
 import com.milan.music.ui.components.SortGlyph
@@ -113,14 +129,30 @@ import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.hazeSource
 import dev.chrisbanes.haze.rememberHazeState
 import kotlin.random.Random
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withTimeoutOrNull
 
-private val ContentBottomPadding = 152.dp
+/**
+ * 列表底部让位：64dp 迷你播放器 + 10dp 底边 + 6dp 手势条让位（与旧 152dp 同口径）。
+ *
+ * 2026-12-10 底部导航栏（米兰/喜欢）移除后从 152dp 收到 80dp —— 原值里
+ * 63dp 是玻璃底栏、10dp 是播放栏与底栏之间的间隙，两者都不在了。
+ * 让位只保证"滚到底时最后一首不被玻璃永久压住"；滚动中途内容从玻璃底下
+ * 穿过去是设计（和搜索框同一套"浮"的逻辑），不是溢出。
+ */
+private val ContentBottomPadding = 80.dp
 
 /**
  * 搜索框叠加层要让给列表的高度：12dp 上留白 + 46dp 输入框 + 2dp 下留白 + 6dp 原始留白。
  *
  * 这个值只在"列表第一项不该被玻璃压住"时用；滚动之后内容是从搜索框**底下**穿过去的，
  * 那正是要的效果。
+ *
+ * 2026-12-12 起它量的是**状态栏下沿**往下的留白：列表已经画到 y = 0，状态栏那一段
+ * 的让位在调用点按实际 inset 加在它前面（见 `contentPadding.top`）。
  */
 private val SearchFieldOverlayHeight = 66.dp
 
@@ -131,6 +163,27 @@ private val SearchFieldOverlayHeight = 66.dp
  * `graphicsLayer` 处的注释）。想恢复"卡片退后"的缩小感，得先解决玻璃采样。
  */
 private val CoverCornerRadius = 28.dp
+
+/**
+ * 队列归零到"判定启动没落地"之间的等待。
+ *
+ * `playQueue` 是同步的，正常情况下调用返回时队列已经在了；这段窗口留给冷启动第一
+ * 帧前后的合法空档（曲库恢复、快照映射、首帧组合），避免刚判完就把一次正在进行的
+ * 启动再跑一遍。6 秒是折中：真失败时用户只多等这 6 秒，而慢设备上的首次映射不会
+ * 被误判。
+ */
+private const val SessionRestartGraceMs = 6_000L
+
+/** 排序菜单选中态高亮的不透明度：够看出"当前项"，又不把玻璃染成一块色板。 */
+private const val SortMenuSelectionAlpha = 0.12f
+
+/** 排序菜单行的外侧留白：高亮块与玻璃内缘之间的距离。 */
+private val SortMenuRowInset = 6.dp
+private val SortMenuRowInsetV = 2.dp
+
+/** 排序菜单行的内侧留白：外侧留白 + 内侧 = 原来的 16dp / 11dp。 */
+private val SortMenuRowInner = 10.dp
+private val SortMenuRowInnerV = 9.dp
 
 @Composable
 fun HomeScreen(
@@ -158,10 +211,31 @@ fun HomeScreen(
     coverProgress: () -> Float = { 0f },
 ) {
     val context = LocalContext.current
+    // 「打开即播」必须发生在界面可见之后。曲库扫描的完成时机不受 UI 控制：用户在
+    // 扫描途中按 Home，扫描照样结束，effect 照样醒——那时起播在 Android 17 的后台
+    // 音频加固下会被静音，用户回到应用只看到"播放器在、没声音"。把 resumed 作为
+    // 硬门，请求留到回前台时再消费。
+    var resumed by remember { mutableStateOf(false) }
+    LifecycleResumeEffect(Unit) {
+        resumed = true
+        onPauseOrDispose { resumed = false }
+    }
     val viewModel: LibraryViewModel = viewModel(factory = LibraryViewModel.factory(container))
     val state by viewModel.state.collectAsStateWithLifecycle()
     val queryText by viewModel.query.collectAsStateWithLifecycle()
     val playerState by container.player.state.collectAsStateWithLifecycle()
+    val sessionError by container.player.sessionError.collectAsStateWithLifecycle()
+
+    // 服务端那一侧的时间线。没有 adb 时，这是唯一能看到"服务建到哪一步"的地方。
+    //
+    // 只在**当前**有一次失败（`sessionError != null`）时才读它。时间线是落在
+    // SharedPreferences 里的历史，读一次就永远非空 —— 之前无条件显示，导致停歌、
+    // 服务正常回收之后首页也会挂一片红字，看起来像"又报错了"。成功接上播放器时
+    // 错误会被清空，红字随之消失。
+    var sessionTrace by remember(context) { mutableStateOf<String?>(null) }
+    LaunchedEffect(sessionError) {
+        sessionTrace = if (sessionError != null) SessionTrace.read(context) else null
+    }
 
     var hasAudioPermission by remember {
         mutableStateOf(
@@ -276,10 +350,16 @@ fun HomeScreen(
     // 否则第一首歌会被永久压在玻璃底下。
     //
     // 搜索框现在两个 tab 都在（2026-10-22），所以这条留白是常量，不再随 tab 动画。
+    //
+    // 状态栏那一条也不让位了（2026-12-12 用户要求「通知栏变透明」）：列表从屏幕最顶
+    // 开始画，滚动时行从状态栏底下穿过，状态栏区域不再是一条把行裁断的硬边。
+    // 静止版式必须与之前一致，所以让位从 `Column.statusBarsPadding()` 搬进了列表的
+    // contentPadding —— 首项仍然落在搜索框下沿，只是那一截现在由 inset 直接量出来。
+    val statusBarInset = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val contentPadding = PaddingValues(
         start = 12.dp,
         end = 12.dp,
-        top = SearchFieldOverlayHeight,
+        top = statusBarInset + SearchFieldOverlayHeight,
         bottom = ContentBottomPadding,
     )
 
@@ -300,16 +380,26 @@ fun HomeScreen(
     // 归零，才会真正走快照恢复。rememberSaveable 会把 true 带过进程死亡（系统恢复
     // Activity 状态时），反而让恢复路径永远不执行。
     //
-    // 代价不在这一页：控制器是 bound client，一旦绑定，播放服务就随**进程**存活而不是
-    // 随 UI，`PlayerController.onUiStopped` 的 release 分支因此走不到。那段 KDoc 里有账。
+    // 代价不在这一页：播放器归进程，队列一旦落下，`PlayerController.onUiStopped` 的
+    // release 分支就不会停它 —— 只有队列为空时才停掉承载通知的服务。
     var autoStarted by remember { mutableStateOf(false) }
     // The widget's play tap is one-shot. Without this watermark the request would
     // stay "new" forever and the effect would restart playback after every library
     // refresh, including immediately after the user paused.
     var handledPlayRequest by remember { mutableLongStateOf(0L) }
-    LaunchedEffect(hasAudioPermission, state.tracks.isNotEmpty(), playRequest) {
+    // 重跑一遍启动路径的票根。会话掉线后由下面的自愈把 `autoStarted` 复位并 +1，
+    // 让同一个 effect 再把"快照恢复 → 随机起点 → playQueue"走一遍：
+    // 启动逻辑只有这一份，重试不能长成第二份。
+    var startTicket by remember { mutableIntStateOf(0) }
+    LaunchedEffect(
+        hasAudioPermission,
+        state.tracks.isNotEmpty(),
+        playRequest,
+        startTicket,
+        resumed,
+    ) {
         if (!hasAudioPermission || state.tracks.isEmpty()) return@LaunchedEffect
-        val decision = decidePlaybackStart(playRequest, handledPlayRequest, autoStarted)
+        val decision = decidePlaybackStart(playRequest, handledPlayRequest, autoStarted, resumed)
         if (!decision.proceed) return@LaunchedEffect
         if (decision.explicitPlay) handledPlayRequest = playRequest
         autoStarted = true
@@ -337,6 +427,34 @@ fun HomeScreen(
                 Random.nextInt(state.tracks.size),
             )
         }
+    }
+
+    // 启动兜底（2026-12-12 用户反馈"下方的播放器没了"）。
+    //
+    // 迷你播放器只在 `queueSize > 0 && currentTrack != null` 时组合。如果一次启动
+    // 在落到播放器之前就失败了（权限在读取途中被撤、快照映射后队列为空、调用线程
+    // 不对），首页会停在"有歌单、没有播放器"，而 `autoStarted` 已经是 true，上面
+    // 那个 effect 不会再跑，用户只能靠点一首歌把它救回来。
+    //
+    // 这里补上唯一的出路：队列归零并持续到宽限期结束 → 复位 `autoStarted` 并重跑
+    // 启动路径。`collectLatest` 保证队列在宽限期内回来就取消这次判定（冷启动第一秒
+    // 的 0 不会触发重跑）；重跑到队列落地后队列值从 0 变 1，`distinctUntilChanged`
+    // 也就不会再空转。
+    LaunchedEffect(hasAudioPermission, state.tracks.isNotEmpty()) {
+        if (!hasAudioPermission || state.tracks.isEmpty()) return@LaunchedEffect
+        container.player.state
+            .map { it.queueSize }
+            .distinctUntilChanged()
+            .collectLatest { size ->
+                if (size > 0) return@collectLatest
+                delay(SessionRestartGraceMs)
+                // 宽限期结束时再看一次实时值：冷启动期间那次 0 到这里早该变正，
+                // 仍是 0 才是真的没队列。
+                if (container.player.state.value.queueSize == 0 && autoStarted) {
+                    autoStarted = false
+                    startTicket++
+                }
+            }
     }
 
     // 播放页下滑时首页的联动圆角。换算成 px 是因为下面的 `graphicsLayer` lambda
@@ -370,8 +488,7 @@ fun HomeScreen(
 
         Column(
             modifier = Modifier
-                .fillMaxSize()
-                .statusBarsPadding(),
+                .fillMaxSize(),
         ) {
             // 曲库/喜欢切换：新列表从下方少许滑入并淡入，旧列表短淡出。
             // 模糊源挂在容器上而不是列表里：曲库、喜欢、以及空的"喜欢"页都
@@ -413,11 +530,18 @@ fun HomeScreen(
         //
         // 排序按钮**在玻璃里面**（2026-10-22 用户要求），搜索框因此铺满整行。左右边距
         // 一并从 20/12 收成 14/14：那对不对称值原来是为了给框外的按钮留位，按钮进了
-        // 框之后它只剩"左边比右边宽 8dp"这一个效果；14dp 也和迷你播放器、底栏同一条竖线。
+        // 框之后它只剩"左边比右边宽 8dp"这一个效果；14dp 也和迷你播放器同一条竖线。
+        //
+        // 长按搜索框触发重新扫描（在组合作用域里取文案：lambda 不是 @Composable）。
+        val rescanningText = stringResource(R.string.library_rescanning)
         SearchField(
             value = queryText,
             onValueChange = viewModel::setQuery,
             onSortClick = { sortMenuOpen = true },
+            onRescan = {
+                viewModel.refresh()
+                Toast.makeText(context, rescanningText, Toast.LENGTH_SHORT).show()
+            },
             hazeState = hazeState,
             modifier = Modifier
                 .align(Alignment.TopCenter)
@@ -434,42 +558,50 @@ fun HomeScreen(
                 .padding(horizontal = 14.dp)
                 .padding(bottom = 10.dp),
         ) {
-            // 迷你播放器随队列出现/消失，底部玻璃导航栏保持贴底不动。
+            // 迷你播放器随队列出现/消失，贴住屏幕底边（2026-12-10 底部导航栏移除后
+            // 它落到了原来底栏的位置）。
+            val playerVisible = playerState.hasQueue && playerState.currentTrack != null
             AnimatedVisibility(
-                visible = playerState.hasQueue && playerState.currentTrack != null,
+                visible = playerVisible,
                 enter = MilanMotion.RiseIn,
                 exit = MilanMotion.SinkOut,
             ) {
-                Column {
-                    MiniPlayer(
-                        state = playerState,
-                        artworkRepository = container.artwork,
-                        hazeState = hazeState,
-                        onClick = onOpenPlayer,
-                        onTogglePlay = container.player::togglePlayPause,
-                        onNext = container.player::next,
-                        onBoundsChange = onMiniPlayerBounds,
-                    )
-                    Spacer(Modifier.height(10.dp))
-                }
+                MiniPlayer(
+                    state = playerState,
+                    artworkRepository = container.artwork,
+                    hazeState = hazeState,
+                    onClick = onOpenPlayer,
+                    onTogglePlay = container.player::togglePlayPause,
+                    onNext = container.player::next,
+                    onBoundsChange = onMiniPlayerBounds,
+                )
             }
-            // 在组合作用域里取值：`context.getString` 走的是 LocalContext，配置变化时
-            // 不会被失效（lint: LocalContextGetResourceValueCall）。
-            val rescanningText = stringResource(R.string.library_rescanning)
-            GlassBottomBar(
-                selected = mainTab,
-                onSelect = { tab ->
-                    // 搜索框现在两个 tab 都在，查询对两个列表一致生效，用户在任何一页
-                    // 都看得见、也清得掉。以前切走要清空查询，是因为它在"喜欢"页不可见，
-                    // 列表会被一个屏幕上找不到原因的条件过滤掉；这个前提没有了。
-                    mainTab = tab
-                },
-                onRescan = {
-                    viewModel.refresh()
-                    Toast.makeText(context, rescanningText, Toast.LENGTH_SHORT).show()
-                },
-                hazeState = hazeState,
-            )
+
+            // 会话拿不到时不留一块空白：把失败原因写出来。
+            //
+            // 这类失败在真机上是完全无声的（只有一条 `Log.w`），而播放器只按队列存在
+            // 与否决定是否组合 —— 没有这行字，用户看到的就是"点了没反应"。技术文案，
+            // 不进 strings.xml：它不是产品文案，是在设备上取证的唯一通道。
+            //
+            // 有服务端时间线就优先显示它：错误本身只说"哪一步失败"，看时间线才知道
+            // 服务起没起来、播放器交没交过来。
+            //
+            // 只有存在**当前**失败时才显示（见上面 sessionTrace 的说明）。停歌之后
+            // 服务正常回收不算故障，界面该是干净的。
+            val detail = sessionError?.let { sessionTrace ?: it }
+            if (!playerVisible && detail != null) {
+                Text(
+                    text = detail,
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.labelSmall,
+                    textAlign = TextAlign.Center,
+                    maxLines = 8,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                )
+            }
         }
 
         // 排序面板从右上角展开，方向和触发按钮一致；遮罩层一起淡入。
@@ -538,16 +670,20 @@ private fun AmbientBackdrop(modifier: Modifier = Modifier) {
     }
 }
 
+@Suppress("DEPRECATION")
 @Composable
 private fun SearchField(
     value: String,
     onValueChange: (String) -> Unit,
     onSortClick: () -> Unit,
+    onRescan: () -> Unit,
     hazeState: HazeState,
     modifier: Modifier = Modifier,
 ) {
     // 读在组合作用域里：`semantics {}` 的 lambda 不是 @Composable，里面不能调 stringResource。
     val sortLabel = stringResource(R.string.cd_sort)
+    val searchLabel = stringResource(R.string.cd_search)
+    val focusManager = LocalFocusManager.current
 
     // 搜索框是浮起的液态玻璃（用户 2026-10-22 明确要求）。
     //
@@ -568,9 +704,42 @@ private fun SearchField(
     // （0xFF2A2419，暖黑），去掉 alpha 也还是一层棕，叠 alpha 就成灰棕。
     val iconInk = iconInkFor(LocalGlassColors.current.isDark)
 
+    // 长按搜索框 = 重新扫描曲库（2026-12-11，接手底栏退役后的重扫入口）。
+    //
+    // 为什么是手写检测器而不是 `detectTapGestures`：后者一上来就 consume down
+    // （源码 `awaitFirstDown(); down.consume()`），文本框的光标定位、排序按钮的
+    // 点击全会被它吃掉。这里只在**长按超时**后才消费事件，短按全程不碰 ——
+    // 输入、清焦点、排序按钮照旧。
+    //
+    // 代价：长按时文本框自己的选词/粘贴菜单可能跟着弹一下。消解办法是触发时
+    // 顺手 `clearFocus()` —— 选词工具栏只在有焦点时显示（CoreTextField 的
+    // hasFocus 门控），先收焦点就把它掐掉了。
+    val currentOnRescan by rememberUpdatedState(onRescan)
+    val rescanGesture = Modifier.pointerInput(Unit) {
+        awaitEachGesture {
+            awaitFirstDown(requireUnconsumed = false)
+            // waitForUpOrCancellation 返回 null 表示被别的手势取消；再包一层哨兵，
+            // 就能把"取消/松手"和"超时（= 长按）"分开 —— withTimeoutOrNull 只在
+            // 超时砍任务时才给出真正的 null。
+            val cancelled = Any()
+            val up = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
+                waitForUpOrCancellation() ?: cancelled
+            }
+            if (up == null) {
+                currentOnRescan()
+                focusManager.clearFocus()
+                // 吃掉余下事件，别让文本框的选词手势跟着跑完。
+                do {
+                    val event = awaitPointerEvent()
+                    event.changes.forEach { it.consume() }
+                } while (event.changes.any { it.pressed })
+            }
+        }
+    }
+
     GlassSurface(
         hazeState = hazeState,
-        modifier = modifier.height(46.dp),
+        modifier = modifier.height(46.dp).then(rescanGesture),
         shape = RoundedCornerShape(20.dp),
     ) {
         Row(
@@ -585,7 +754,9 @@ private fun SearchField(
             BasicTextField(
                 value = value,
                 onValueChange = onValueChange,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .weight(1f)
+                    .semantics { contentDescription = searchLabel },
                 singleLine = true,
                 textStyle = MaterialTheme.typography.bodyLarge.copy(
                     color = MaterialTheme.colorScheme.onBackground,
@@ -630,6 +801,10 @@ private fun SearchField(
     }
 }
 
+// `MaterialShapes` / `toShape()` 在 material3 1.5 仍标着 Expressive 实验注解：形状本身
+// 是稳定的设计语言（M3 Expressive 的 squircle 族），不稳定的是 API 签名。这里只取
+// 一个静态形状做选中态底色，随时可以换回 `RoundedCornerShape`，所以按最小范围 opt-in。
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun SortMenuOverlay(
     hazeState: HazeState,
@@ -638,8 +813,11 @@ private fun SortMenuOverlay(
     onDismiss: () -> Unit,
 ) {
     // 面板出现时圆角从 28dp 收到 20dp：正面板"从更圆的初始态压成终态"，
-    // 是 M3 Expressive 的 menu 形状收敛里当前依赖能复现的那一半
-    // （完整形状库 `MaterialShapes` 要 material3 1.5+，本工程是 1.4.0）。
+    // 是 M3 Expressive 的 menu 形状收敛里当前依赖能复现的那一半。
+    //
+    // 面板保持圆角矩形，形状库用在菜单项的选中态上：`MaterialShapes.Square` 是一枚
+    // 已归一化的 squircle，边角半径由形状按自身尺寸决定，宽度 156dp 的窄面板里读作
+    // "圆角块"；换成 cookie / soft-burst 那类多瓣形状则会把菜单读成"花"。
     //
     // 这里改的是 `GraphicsLayer.shape` 的裁剪路径，**不动采样区域** —— haze 按节点
     // bounds 取样，bounds 没变，所以不会重演第 71 批那次"玻璃里浮出放大错位文字"。
@@ -650,6 +828,7 @@ private fun SortMenuOverlay(
         animationSpec = MilanMotion.SheetDp,
         label = "sort-menu-corner",
     )
+    val selectionShape = MaterialShapes.Square.toShape()
 
     Box(Modifier.fillMaxSize()) {
         Box(
@@ -675,11 +854,28 @@ private fun SortMenuOverlay(
         ) {
             Column(Modifier.padding(vertical = 6.dp)) {
                 SortMode.entries.forEach { mode ->
+                    val selectedNow = mode == selected
+                    val selectionTint by animateColorAsState(
+                        targetValue = if (selectedNow) {
+                            MaterialTheme.colorScheme.primary.copy(alpha = SortMenuSelectionAlpha)
+                        } else {
+                            Color.Transparent
+                        },
+                        animationSpec = tween(MilanMotion.FastMs),
+                        label = "sort-menu-selection",
+                    )
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clickable { onSelect(mode) }
-                            .padding(horizontal = 16.dp, vertical = 11.dp),
+                            // 6 + 10 = 原来的 16dp 左右内边距，2 + 9 = 原来的 11dp 上下
+                            // 内边距：高亮块贴着面板内缘留 6dp，行高与点按区域不变。
+                            .padding(horizontal = SortMenuRowInset, vertical = SortMenuRowInsetV)
+                            .background(selectionTint, selectionShape)
+                            .padding(
+                                horizontal = SortMenuRowInner,
+                                vertical = SortMenuRowInnerV,
+                            ),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
@@ -688,7 +884,7 @@ private fun SortMenuOverlay(
                             style = MaterialTheme.typography.bodyLarge,
                             color = MaterialTheme.colorScheme.onBackground,
                         )
-                        if (mode == selected) {
+                        if (selectedNow) {
                             Icon(
                                 imageVector = Icons.Rounded.Check,
                                 contentDescription = null,
@@ -697,146 +893,6 @@ private fun SortMenuOverlay(
                             )
                         }
                     }
-                }
-            }
-        }
-    }
-}
-
-/**
- * 一个 tab 的图标来源。
- *
- * 米兰 tab 用自带黑白的太极位图（不能 tint，否则两半会变成同一个颜色），
- * 喜欢 tab 仍是 material 线条图标，靠 tint 跟随取色档。
- */
-private sealed interface TabIcon {
-    data class Vector(val image: ImageVector) : TabIcon
-
-    /** 已经自带颜色的位图，不 tint；选中态只用 alpha 区分。 */
-    data class Plain(@DrawableRes val res: Int) : TabIcon
-}
-
-private data class BottomTab(
-    val icon: TabIcon,
-    val label: String,
-    val accent: TabAccent,
-)
-
-/** 选中态的取色档：红（[LikedRed]，与列表里的收藏红同一枚）或墨色（浅色纯黑 / 深色 Moonlight）。 */
-private enum class TabAccent { Liked, Ink }
-
-@Composable
-private fun GlassBottomBar(
-    selected: Int,
-    onSelect: (Int) -> Unit,
-    onRescan: () -> Unit,
-    hazeState: HazeState,
-) {
-    // 纯黑在 Night 上只有 1.05:1、等于隐形，所以墨色档在深色主题里换成 Moonlight
-    // （与搜索框里的图标同一条规则，见 `iconInkFor`）。
-    val inkAccent = iconInkFor(LocalGlassColors.current.isDark)
-
-    // 米兰 tab 的太极每点一次原地转半圈。存的是累积角度而不是布尔值，
-    // 所以连点会一圈圈接着转，不会在中途"掉头"回到原位。
-    var spinTarget by remember { mutableFloatStateOf(0f) }
-    val spin by animateFloatAsState(
-        targetValue = spinTarget,
-        animationSpec = tween(MilanMotion.SlowMs, easing = MilanMotion.Standard),
-        label = "tab-taiji-spin",
-    )
-
-    val libraryTabLabel = stringResource(R.string.tab_library)
-    val favoritesTabLabel = stringResource(R.string.tab_favorites)
-    val tabs = remember(libraryTabLabel, favoritesTabLabel) {
-        listOf(
-            // 应用图标的太极，已裁掉外圈描边并补成黑白两半（drawable-night 里反相），
-            // 22dp 框内不额外缩放。
-            BottomTab(
-                icon = TabIcon.Plain(R.drawable.ic_tab_taiji),
-                label = libraryTabLabel,
-                accent = TabAccent.Ink,
-            ),
-            BottomTab(TabIcon.Vector(Icons.Rounded.Favorite), favoritesTabLabel, TabAccent.Liked),
-        )
-    }
-
-    GlassSurface(
-        hazeState = hazeState,
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(28.dp),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(vertical = 8.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            tabs.forEachIndexed { index, tab ->
-                val active = selected == index
-                val tint by animateColorAsState(
-                    targetValue = if (active) {
-                        when (tab.accent) {
-                            // 「米兰」tab 图标与文字都是黑色，「喜欢」tab 是收藏红（与列表心形同一枚红）。
-                            TabAccent.Ink -> inkAccent
-                            TabAccent.Liked -> LikedRed
-                        }
-                    } else {
-                        MaterialTheme.colorScheme.onBackground.copy(alpha = 0.55f)
-                    },
-                    animationSpec = tween(MilanMotion.MediumMs, easing = MilanMotion.Standard),
-                    label = "tab-tint-$index",
-                )
-                val iconScale by animateFloatAsState(
-                    targetValue = if (active) 1.08f else 1f,
-                    animationSpec = MilanMotion.Press,
-                    label = "tab-icon-scale-$index",
-                )
-
-                Column(
-                    modifier = Modifier
-                        .noRippleCombinedClickable(
-                            role = Role.Tab,
-                            pressScale = 0.94f,
-                            onClick = {
-                                if (index == 0) spinTarget += 180f
-                                onSelect(index)
-                            },
-                            onLongClick = if (index == 0) onRescan else null,
-                        )
-                        .padding(horizontal = 30.dp, vertical = 3.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    val iconModifier = Modifier
-                        .size(22.dp)
-                        .graphicsLayer {
-                            scaleX = iconScale
-                            scaleY = iconScale
-                            // 只有米兰的太极转；喜欢的心形保持不动。
-                            rotationZ = if (index == 0) spin else 0f
-                        }
-
-                    when (val icon = tab.icon) {
-                        is TabIcon.Vector -> Icon(
-                            imageVector = icon.image,
-                            contentDescription = tab.label,
-                            tint = tint,
-                            modifier = iconModifier,
-                        )
-
-                        is TabIcon.Plain -> Image(
-                            painter = painterResource(icon.res),
-                            contentDescription = tab.label,
-                            alpha = if (active) 1f else 0.55f,
-                            modifier = iconModifier,
-                        )
-                    }
-                    Spacer(Modifier.height(3.dp))
-                    Text(
-                        text = tab.label,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = tint,
-                    )
                 }
             }
         }
@@ -904,7 +960,11 @@ private fun Context.openAppSettings() {
         Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
         Uri.fromParts("package", packageName, null),
     ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    runCatching { startActivity(intent) }
+    try {
+        startActivity(intent)
+    } catch (_: Exception) {
+        // No activity on this device can resolve the settings intent; nothing to do.
+    }
 }
 
 private fun audioPermissionName(): String =

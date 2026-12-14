@@ -48,7 +48,11 @@ internal fun rememberAnimationScale(): Float {
         )
         onDispose {
             // 注销一个未注册成功的观察者会抛；而这里抛出去没有任何人接得住。
-            runCatching { resolver.unregisterContentObserver(observer) }
+            try {
+                resolver.unregisterContentObserver(observer)
+            } catch (_: Exception) {
+                // Best effort: the observer may already be gone.
+            }
         }
     }
 

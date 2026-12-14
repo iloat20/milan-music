@@ -11,9 +11,20 @@ import androidx.compose.ui.graphics.Color
 import dev.chrisbanes.haze.HazePerformanceMode
 import dev.chrisbanes.haze.LocalHazePerformanceMode
 
-private val LightColors = lightColorScheme(
+/**
+ * 浅色主题的配色表。
+ *
+ * `internal` 而不是 `private`：`LightThemeContrastTest` 要断言**这里真正生效的那组值**。
+ * 早先 `GlassMaterialTest` 吃过一次亏 —— 测试自己复制一份数值，改主题不会变红，
+ * 那等于只测了测试自己。
+ *
+ * 2026-12-10 `onPrimary` 由 White 改为 [Ink]：白色 #FFFFFF 对 primary Amber(#BE9743)
+ * 对比度只有 **2.73:1**，低于 WCAG 2.1 AA 正文 4.5:1 的门槛；[Ink](#2A2419) 对
+ * Amber 为 **5.64:1**，达标。`primary` 及其余 token 本轮未动。
+ */
+internal val LightColors = lightColorScheme(
     primary = Amber,
-    onPrimary = Color.White,
+    onPrimary = Ink,
     primaryContainer = AmberPale,
     onPrimaryContainer = GoldInk,
     secondary = AmberBright,

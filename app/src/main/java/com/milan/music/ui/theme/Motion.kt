@@ -159,8 +159,11 @@ object MilanMotion {
      * 排序面板的圆角：展开前的初值，与展开后的 [SortMenuCorner]。
      *
      * 差 8dp 是一次形状收敛 —— 面板从更圆的初始态压到终态，正是 M3 Expressive 的
-     * "menu 从触发点的形状长成面板"里可复现的那一半（完整形状库在 material3 1.5+，
-     * 当前 1.4.0 没有 `MaterialShapes`）。
+     * "menu 从触发点的形状长成面板"里可复现的那一半。
+     *
+     * 面板本身仍然是圆角矩形而不是 `MaterialShapes` 的多边形：菜单容器用 cookie /
+     * soft-burst 那类多瓣形状会读成"花"，与菜单语汇不符。1.5 的形状库用在菜单项的
+     * 选中态上（见 `SortMenuOverlay`），面板只负责收敛。
      */
     val SortMenuCornerFrom: Dp = 28.dp
     val SortMenuCorner: Dp = 20.dp

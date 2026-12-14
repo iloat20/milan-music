@@ -27,8 +27,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.milan.music.R
 import com.milan.music.data.media.ArtworkRepository
 import com.milan.music.data.model.Track
 import com.milan.music.ui.text.artistText
@@ -48,6 +51,7 @@ fun TrackRow(
     modifier: Modifier = Modifier,
 ) {
     val highlight = MaterialTheme.colorScheme.primary
+    val playLabel = stringResource(R.string.cd_play)
 
     // 当前曲目只靠标题色与跳动波形标识，整行不再铺 primary 底色：
     // 列表是多行并排的，一块半透明色带会把行与行切成两截。
@@ -61,7 +65,7 @@ fun TrackRow(
         modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(18.dp))
-            .clickable(onClick = onClick)
+            .clickable(onClickLabel = playLabel, role = Role.Button, onClick = onClick)
             .padding(start = 10.dp, end = 4.dp, top = 7.dp, bottom = 7.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {

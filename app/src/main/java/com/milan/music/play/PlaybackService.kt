@@ -3,6 +3,9 @@ package com.milan.music.play
 import android.app.PendingIntent
 import android.content.ComponentCallbacks2
 import android.content.Intent
+import android.os.Build
+import android.os.Bundle
+import android.os.IBinder
 import android.os.SystemClock
 import android.util.Log
 import androidx.annotation.OptIn
@@ -21,11 +24,15 @@ import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.upstream.DefaultAllocator
+import androidx.media3.session.CommandButton
+import androidx.media3.session.DefaultMediaNotificationProvider
 import androidx.media3.session.LibraryResult
 import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaLibraryService.MediaLibrarySession
 import androidx.media3.session.MediaSession
+import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionError
+import androidx.media3.session.SessionResult
 import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
@@ -36,6 +43,7 @@ import com.milan.music.R
 import com.milan.music.data.model.Track
 import com.milan.music.di.AppContainer
 import com.milan.music.diag.AudioPipeline
+import com.milan.music.diag.SessionTrace
 import com.milan.music.diag.classifyPlaybackFailure
 import com.milan.music.diag.stuckDetailOf
 import com.milan.music.ui.text.albumArtistText
@@ -55,16 +63,18 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * Hosts the ExoPlayer instance in a foreground service so playback survives
- * when the activity is backgrounded, and exposes a MediaSession for the system
- * notification, lock screen and Bluetooth controls.
+ * 进程级播放器的系统集成外壳：前台保活、通知栏、锁屏、蓝牙、Android Auto。
  *
- * Opted into `@UnstableApi` at class level: this service exists to configure ExoPlayer
- * internals (`setPreloadConfiguration`, `DefaultAllocator`, the renderers factory), so
- * every such reference here is deliberate. Member-level `@OptIn` was tried first and
- * does not satisfy lint's UnsafeOptInUsageError check for a private property.
+ * 播放器本身不在这里，它归 [PlaybackEngine]（进程），所以服务起不来只丢通知，
+ * 不会丢声音。服务仍然要存在，因为系统控件与后台保活都必须挂在一个前台服务上。
+ *
+ * Opted into `@UnstableApi` at class level: this service configures ExoPlayer
+ * internals (`setPreloadConfiguration`, `DefaultAllocator`, the renderers factory),
+ * so every such reference here is deliberate. Member-level `@OptIn` was tried first
+ * and does not satisfy lint's UnsafeOptInUsageError check for a private property.
  */
 @OptIn(UnstableApi::class)
 class PlaybackService : MediaLibraryService() {
@@ -72,6 +82,25 @@ class PlaybackService : MediaLibraryService() {
     private var mediaSession: MediaLibrarySession? = null
     private var artworkLoader: ArtworkBitmapLoader? = null
     private var libraryTree: LibraryTree? = null
+
+    /**
+     * onCreate 建好的播放器，独立留一个引用。
+     *
+     * [mediaSession] 是它唯一的持有者，而 `onGetSession` 要把"会话是否还在"这件事
+     * 说清楚 —— 会话没了的时候必须还能判断播放器在不在，否则只剩一句"拒绝连接"。
+     */
+    private var playerRef: ExoPlayer? = null
+
+    /**
+     * Favourite ids as last read from `UserDataStore`, and the heart state last published
+     * to the system media controls.
+     *
+     * Cached instead of read per transition: a track change runs on the application looper
+     * (the frame the user is waiting on) and must not wait for a DataStore read. `null`
+     * means "nothing published yet", which forces the first publish.
+     */
+    private var favoriteIds: Set<Long> = emptySet()
+    private var favoriteButtonState: Boolean? = null
 
     /**
      * Owns the snapshot ticker and the asynchronous library callbacks.
@@ -100,12 +129,12 @@ class PlaybackService : MediaLibraryService() {
         get() = container?.playbackSnapshot
 
     /**
-     * The sample-buffer pool handed to [DefaultLoadControl].
+     * 挂在播放器上的快照/增益/收藏监听器。
      *
-     * Held here so memory-pressure callbacks can return its segments before the
-     * service dies; see [releaseBufferPool].
+     * 播放器是进程级的，比服务活得久：不摘掉的话，每起一次服务就多挂一份回调，
+     * 快照写入、ReplayGain 计算与收藏推送会被重复执行。
      */
-    private var bufferAllocator: DefaultAllocator? = null
+    private var attachedListener: Player.Listener? = null
 
     /**
      * 换曲/起播到真正出声的采样器。
@@ -175,6 +204,105 @@ class PlaybackService : MediaLibraryService() {
      * `setMediaItems` call.
      */
     private val sessionCallback = object : MediaLibrarySession.Callback {
+        /**
+         * Grants the favourite command on top of media3's own sets.
+         *
+         * The default implementation hands a trusted controller
+         * `DEFAULT_SESSION_AND_LIBRARY_COMMANDS`, which contains only predefined commands.
+         * A custom command is sendable only if it is in the available set, so the favourite
+         * button would come back disabled (media3 flips `enabled` off rather than throwing)
+         * without this. The base set is reused verbatim instead of rebuilt: it is what carries
+         * the library commands the browse tree needs.
+         */
+        override fun onConnect(
+            session: MediaSession,
+            controller: MediaSession.ControllerInfo,
+        ): MediaSession.ConnectionResult {
+            // 这个回调是整条链路的门：它一抛，绑定事务就失败，控制器永远装不上，
+            // 界面上就是"曲库在、播放器不在"（迷你播放器只在 queueSize > 0 时组合），
+            // 而且没有任何自愈路径。收藏按钮只是附加项，不值得拿会话去换 —— 默认
+            // 结果永远是兜底。
+            //
+            // 两行取证：进没进来（说明服务端确实把会话交出去了），以及结果是不是
+            // 被接受。media3 在 `isAccepted == false` 和 onConnect 抛异常两种情况下
+            // 给客户端的是同一句 "Session rejected"，不记这一行分不出来。
+            SessionTrace.record(
+                this@PlaybackService,
+                "onConnect pkg=${controller.packageName} trusted=${controller.isTrusted}",
+            )
+            return try {
+                acceptedWithFavoriteButton(session, controller).also { result ->
+                    SessionTrace.record(
+                        this@PlaybackService,
+                        "onConnect accepted=${result.isAccepted}",
+                    )
+                }
+            } catch (error: Exception) {
+                SessionTrace.record(
+                    this@PlaybackService,
+                    "onConnect failed ${error.javaClass.simpleName}: ${error.message}",
+                )
+                Log.w(TAG, "onConnect: falling back to the default connection result", error)
+                MediaSession.ConnectionResult.AcceptedResultBuilder(session, controller).build()
+            }
+        }
+
+        /**
+         * The default result plus the custom favourite command.
+         *
+         * A custom command is sendable only when it is in the available set, so without
+         * the extra entry the system panel's heart would come back disabled.
+         */
+        private fun acceptedWithFavoriteButton(
+            session: MediaSession,
+            controller: MediaSession.ControllerInfo,
+        ): MediaSession.ConnectionResult {
+            val trusted = controller.isTrusted
+            val baseCommands = if (trusted) {
+                MediaSession.ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS
+            } else {
+                MediaSession.ConnectionResult.DEFAULT_UNTRUSTED_SESSION_AND_LIBRARY_COMMANDS
+            }
+            val playerCommands = if (trusted) {
+                MediaSession.ConnectionResult.DEFAULT_PLAYER_COMMANDS
+            } else {
+                MediaSession.ConnectionResult.DEFAULT_UNTRUSTED_PLAYER_COMMANDS
+            }
+            return MediaSession.ConnectionResult.AcceptedResultBuilder(session, controller)
+                .setAvailableSessionCommands(baseCommands.buildUpon().add(FAVORITE_COMMAND).build())
+                .setAvailablePlayerCommands(playerCommands)
+                .build()
+        }
+
+        /**
+         * Toggles the favourite flag of the playing track from the system media controls.
+         *
+         * The state lives in [UserDataStore], not in the session: the button's own icon is
+         * re-published from the DataStore flow (see [publishFavoriteButton]), so this handler
+         * does not wait for the write. The DataStore write is the same one the in-app heart
+         * uses, and [UserDataStore] already logs and swallows disk failures — a tap must not
+         * fail a binder transaction.
+         */
+        override fun onCustomCommand(
+            session: MediaSession,
+            controller: MediaSession.ControllerInfo,
+            customCommand: SessionCommand,
+            args: Bundle,
+        ): ListenableFuture<SessionResult> {
+            if (customCommand.commandCode != FAVORITE_COMMAND.commandCode) {
+                // SessionError, not SessionResult.RESULT_ERROR_*: lint's WrongConstant
+                // allowlist is written against the former, and they carry the same values.
+                return Futures.immediateFuture(SessionResult(SessionError.ERROR_NOT_SUPPORTED))
+            }
+            val trackId = session.player.currentMediaItem?.mediaId?.toLongOrNull()
+            val store = container?.userData
+            if (trackId == null || store == null) {
+                return Futures.immediateFuture(SessionResult(SessionError.ERROR_BAD_VALUE))
+            }
+            serviceScope.launch { store.toggleFavorite(trackId) }
+            return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+        }
+
         override fun onAddMediaItems(
             mediaSession: MediaSession,
             controller: MediaSession.ControllerInfo,
@@ -188,31 +316,43 @@ class PlaybackService : MediaLibraryService() {
             // and [queueMetadataLock] keeps concurrent resolutions in call order.
             val future = SettableFuture.create<List<MediaItem>>()
             serviceScope.launch {
-                try {
-                    queueMetadataLock.withLock {
-                        val startedAtMs = SystemClock.elapsedRealtime()
-                        val resolved = try {
-                            withContext(Dispatchers.Default) { resolveQueueMetadata(mediaItems) }
-                        } catch (e: CancellationException) {
-                            // Cancelled mid-resolution while the service is going away.
-                            // Complete anyway: a caller blocked on this future must not hang.
-                            mediaItems
-                        } catch (e: Exception) {
-                            Log.w(TAG, "queue metadata resolution failed", e)
-                            mediaItems
+                // 解析必须有上限。`setMediaItems` 要等这个 future 才把队列落进会话，
+                // 一旦它悬住，界面上就是"点歌没反应、播放器也没有"（queueSize 恒为 0），
+                // 而且没有任何超时能把它救回来。超时就退回未补全元数据的原始条目：
+                // 播放照常，只是通知栏少了专辑信息。
+                val resolved = try {
+                    withTimeoutOrNull(QUEUE_METADATA_TIMEOUT_MS) {
+                        queueMetadataLock.withLock {
+                            val startedAtMs = SystemClock.elapsedRealtime()
+                            val items = try {
+                                withContext(Dispatchers.Default) { resolveQueueMetadata(mediaItems) }
+                            } catch (e: CancellationException) {
+                                // 让 withTimeoutOrNull 看得见这次取消，别当成解析结果。
+                                throw e
+                            } catch (e: Exception) {
+                                Log.w(TAG, "queue metadata resolution failed", e)
+                                mediaItems
+                            }
+                            Log.i(
+                                TAG,
+                                "queue metadata resolved ${mediaItems.size} items " +
+                                    "in ${SystemClock.elapsedRealtime() - startedAtMs} ms",
+                            )
+                            items
                         }
-                        Log.i(
-                            TAG,
-                            "queue metadata resolved ${mediaItems.size} items " +
-                                "in ${SystemClock.elapsedRealtime() - startedAtMs} ms",
-                        )
-                        future.set(resolved)
                     }
                 } catch (e: CancellationException) {
-                    // Cancelled while queued behind another resolution; its body never
-                    // ran, so nothing has completed this future yet.
-                    future.set(mediaItems)
+                    // 服务在解析途中被销毁：future 也要补完，调用方不能悬着。
+                    mediaItems
                 }
+                if (resolved == null) {
+                    Log.w(
+                        TAG,
+                        "queue metadata resolution timed out after " +
+                            "${QUEUE_METADATA_TIMEOUT_MS}ms; queueing unresolved items",
+                    )
+                }
+                future.set(resolved ?: mediaItems)
             }
             return future
         }
@@ -339,7 +479,7 @@ class PlaybackService : MediaLibraryService() {
 
     /** Rebuilds one queue item's metadata from the index entry the controller wrote. */
     private fun MediaItem.withMetadata(track: Track): MediaItem = buildUpon()
-        .setMediaMetadata(track.toMediaMetadata())
+        .setMediaMetadata(track.toMediaMetadata(this@PlaybackService))
         .build()
 
     /**
@@ -372,27 +512,6 @@ class PlaybackService : MediaLibraryService() {
         return resolved
     }
 
-    private fun Track.toMediaMetadata(): MediaMetadata = MediaMetadata.Builder()
-        .setTitle(titleText(this@PlaybackService))
-        .setArtist(artistText(this@PlaybackService))
-        .setAlbumTitle(albumText(this@PlaybackService))
-        // Album artist is what Android Auto groups by; artist alone merges compilations
-        // into whichever performer the file names first. Blank falls back to `artist`.
-        .setAlbumArtist(albumArtistText(this@PlaybackService))
-        .setArtworkUri(uri)
-        .setDurationMs(duration)
-        // Zero is MediaStore's "column missing", not a real value. Passing it through
-        // would put "track 0" and "year 0" into the system UI and Auto's sort keys.
-        .setTrackNumber(trackNumber.takeIf { it > 0 })
-        .setReleaseYear(year.takeIf { it > 0 })
-        // These items are queue entries, not containers. Stating it explicitly
-        // matters when a library browser is the one asking: its items carried
-        // isPlayable=true, and replacing the whole metadata object would otherwise
-        // reset the flag to its false default.
-        .setIsPlayable(true)
-        .setIsBrowsable(false)
-        .build()
-
     /**
      * A full item for [onPlaybackResumption], which bypasses `onAddMediaItems`.
      *
@@ -402,7 +521,7 @@ class PlaybackService : MediaLibraryService() {
     private fun Track.toMediaItemWithMetadata(): MediaItem = MediaItem.Builder()
         .setMediaId(id.toString())
         .setUri(uri)
-        .setMediaMetadata(toMediaMetadata())
+        .setMediaMetadata(toMediaMetadata(this@PlaybackService))
         .build()
 
     /**
@@ -729,223 +848,56 @@ class PlaybackService : MediaLibraryService() {
         )
     }
 
+    override fun onBind(intent: Intent?): IBinder? {
+        // 绑定动作和连接请求是两条独立的路径：onBind 返回 null 时服务照样 onCreate、
+        // 照样被销毁，客户端却拿不到会话。分开记，才能看出是"没绑上"还是"绑上了被拒"。
+        SessionTrace.record(this, "onBind action=${intent?.action}")
+        return super.onBind(intent)
+    }
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        // 服务是被"最后一个客户端解绑"带走的，还是被别人 stop 掉的，这里的区别就是
+        // 有没有这一行。media3 在 onDestroy 里会断开所有还挂着的控制器 —— 如果客户端
+        // 在这种时刻还没连上，它看到的就是那句"会话拒绝了连接"。
+        SessionTrace.record(this, "onUnbind")
+        return super.onUnbind(intent)
+    }
+
     override fun onCreate() {
         super.onCreate()
+        SessionTrace.record(this, "service onCreate sdk=${Build.VERSION.SDK_INT}")
 
-        // Float output keeps 24-bit sources at full precision instead of truncating
-        // to 16-bit integers. Devices that cannot take float PCM fall back on their
-        // own; this only removes the artificial ceiling.
+        // 通知栏小图标换成应用自有的唱片环剪影（ic_stat_milan）。media3 1.11.1 的
+        // provider Builder 只暴露渠道参数，小图标要在 provider 实例上 setSmallIcon；
+        // 渠道沿用库默认（DEFAULT_CHANNEL_ID / DEFAULT_CHANNEL_NAME），不另设
+        // channelId/channelName，避免已安装用户多出一个重复通知渠道。
+        val notificationProvider = DefaultMediaNotificationProvider.Builder(this).build().apply {
+            setSmallIcon(R.drawable.ic_stat_milan)
+        }
+        setMediaNotificationProvider(notificationProvider)
+
+        // 播放器归进程（见 PlaybackEngine），服务只取用。
         //
-        // Offload is off (see below), so ExoPlayer always builds a MediaCodec and this
-        // ranking runs on every track instead of on a fallback path.
-        // See InProcessCodecSelector for why only the software tier gets reordered.
-        //
-        // Offload is *not* configured here: since Media3 1.11 the renderers factory
-        // no longer owns that switch and the old setEnableAudioOffload() is gone — the
-        // mode lives in the player's TrackSelectionParameters, left at its default.
-        // Decoder fallback is off by default in media3, and with it off
-        // MediaCodecRenderer only ever attempts `decoderInfos.get(0)`. Combined with a
-        // selector that reorders the platform list, that turns a *preference* into the
-        // only candidate: one `configure()` failure on the promoted in-process decoder
-        // ends in ExoPlaybackException with no retry, where the stock ordering would
-        // have walked on to the next decoder. Turning it on restores that walk.
-        val renderersFactory = DefaultRenderersFactory(this)
-            .setMediaCodecSelector(InProcessCodecSelector)
-            .setEnableDecoderFallback(true)
-            .setEnableAudioFloatOutput(true)
-
-        // Sample buffers are pooled inside DefaultAllocator, but the instance that
-        // DefaultLoadControl builds for itself uses `trimOnReset = true`, and
-        // `reset()` with that flag drives the target size to zero:
-        //
-        //   DefaultAllocator.reset()      -> if (trimOnReset) setTargetBufferSize(0)
-        //   setTargetBufferSize(0)        -> 0 < current, so trim()
-        //   trim()                        -> availableAllocationCount = 0
-        //
-        // So every track change releases the whole pool and the next track allocates
-        // it again — 30 s of FLAC at 1411 kbps is ~5.3 MB, i.e. 82 segments of 64 KB,
-        // freed and re-created on each skip. Passing `trimOnReset = false` keeps the
-        // pool across skips; [releaseBufferPool] returns it once the app is in the
-        // background with nothing playing, and the GC takes it with the service.
-        //
-        // The segment size is not a free parameter: it must stay at the platform
-        // default, because trim() works in whole segments and a different size would
-        // make the pool's byte accounting drift from what DefaultLoadControl expects.
-        val allocator = DefaultAllocator(
-            /* trimOnReset = */ false,
-            /* individualAllocationSize = */ C.DEFAULT_BUFFER_SEGMENT_SIZE,
-        )
-        bufferAllocator = allocator
-
-        // Time-based buffering is unchanged; [ByteCappedLoadControl] layers a byte
-        // ceiling on top of it so a 30-second window cannot mean 17 MB on a 24-bit
-        // file. The floor is shared with the delegate on purpose: the cap is not
-        // allowed to shrink the buffer below it.
-        val loadControl = ByteCappedLoadControl(
-            delegate = DefaultLoadControl.Builder()
-                .setAllocator(allocator)
-                .setBufferDurationsMs(
-                    /* minBufferMs = */ MIN_BUFFER_MS,
-                    /* maxBufferMs = */ MAX_BUFFER_MS,
-                    /* bufferForPlaybackMs = */ 120,
-                    /* bufferForPlaybackAfterRebufferMs = */ 500,
-                )
-                .build(),
-            allocator = allocator,
-            byteCap = ByteCappedLoadControl.DEFAULT_BYTE_CAP,
-            minBufferUs = MIN_BUFFER_MS * 1_000L,
-        )
-
-        val player = ExoPlayer.Builder(this)
-            .setRenderersFactory(renderersFactory)
-            // Default buffer targets streaming; local files can start almost
-            // immediately, so the rebuffer threshold is cut from 2.5 s to 120 ms.
-            // This is the only term in first-play latency that is actually ours:
-            // reading a local file costs a few ms and decoder init 10-50 ms, while
-            // everything below this number is pure waiting before the first frame.
-            // It costs no memory, only slack against a slow storage read.
-            .setLoadControl(loadControl)
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(C.USAGE_MEDIA)
-                    .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
-                    .build(),
-                true,
-            )
-            // Hold a partial wake lock (WAKE_LOCK is declared) so playback keeps
-            // running while the screen is off; without it some OEMs stall the
-            // decoder thread once the device dozes.
-            //
-            // Media3 1.9 release notes say this is now the default and the call can
-            // be dropped. By value that is true in 1.11.1 — but only as a side
-            // effect: with `wakeModeSet == false`, `ExoPlayerImpl` enables the wake
-            // lock iff `Builder.experimentalEnableStuckPlayingDetection` is true,
-            // because the flag is what decides whether the four stuck-detection
-            // timeouts are finite. That is an *experimental* default standing in for
-            // a power contract: flipping it, or setting any single stuck timeout to
-            // MAX_VALUE, turns the wake lock off silently and the only symptom is
-            // playback stalling in doze. So the value stays explicit. This is also
-            // the app's only wake lock handling — no WakeLockManager, no manual
-            // acquire/release.
-            .setWakeMode(C.WAKE_MODE_LOCAL)
-            .setHandleAudioBecomingNoisy(true)
-            .build()
-
-        // Warm the head of the next queue item so a skip does not have to wait for
-        // its first samples. The unit is microseconds; the default value is
-        // Long.MIN_VALUE + 1, a sentinel that disables preloading entirely, so this
-        // has to be set explicitly. Five seconds of *compressed* samples is a few
-        // hundred KB (FLAC ~0.6 MB) — it is the prep work only, no decoder is built.
-        // This is deliberately not PreloadMediaSource: that one keeps a second
-        // MediaPeriod plus its own looper per preloaded item and exists for list
-        // preview / audition, which this app does not do.
-        player.setPreloadConfiguration(ExoPlayer.PreloadConfiguration(5_000_000L))
-
-        // Audio offload is deliberately left at its default, which is
-        // AUDIO_OFFLOAD_MODE_DISABLED (mode 0 in the builder's field initialiser).
-        // It is the biggest power win a local player can get — decoding moves to the
-        // DSP and the CPU only feeds the buffer — but it only pays out when the
-        // platform actually accepts the track: media3's support check requires bit0
-        // (OFFLOAD_SUPPORTED) of AudioManager.getDirectPlaybackSupport, and a device
-        // that reports only DIRECT_PLAYBACK_BITSTREAM_SUPPORTED (value 4) never hits
-        // it. Every format probed on the reference device returned 4, so the mode was
-        // enabled in name only: the MediaCodec path ran anyway.
-        //
-        // What turning it on costs, on the devices where it does hit:
-        //   * the sink owns the timeline, so end padding and position reporting follow
-        //     the DSP instead of the file — a swallowed first sample or a progress bar
-        //     lagging by one buffer, and only on the offload path;
-        //   * offload bypasses ExoPlayer's audio post-processing, so any future
-        //     equalizer, crossfade or loudness gain would have to switch the mode off
-        //     while it is active;
-        //   * an album can mix both paths (WAV and ALAC have no platform encoding and
-        //     can never offload), which makes the two defects above hard to reproduce.
-        //
-        // Re-enabling means restoring the mode *and* a hard gapless requirement
-        // (setIsGaplessSupportRequired), otherwise the hardware flushes a silence
-        // frame between tracks of a continuous album.
-
-        // Which decoder actually ran is not observable from the UI, and with offload
-        // off there is no second path to confuse it with — this single callback is the
-        // decisive evidence that the ranking above took effect on a given device. It
-        // fires at most once per state change, never per frame.
-        player.addAnalyticsListener(
-            object : AnalyticsListener {
-                override fun onAudioDecoderInitialized(
-                    eventTime: AnalyticsListener.EventTime,
-                    decoderName: String,
-                    initializedTimestampMs: Long,
-                    initializationDurationMs: Long,
-                ) {
-                    Log.i(TAG, "audio decoder=$decoderName initMs=$initializationDurationMs")
-                }
-
-                /**
-                 * The format the renderer actually hands to `AudioTrack`.
-                 *
-                 * `setEnableAudioFloatOutput(true)` is a request; this line is the
-                 * result. `pcm=s16` on a 24-bit source means the flag was ignored on
-                 * this device, which is otherwise indistinguishable from it working.
-                 */
-                override fun onAudioInputFormatChanged(
-                    eventTime: AnalyticsListener.EventTime,
-                    format: Format,
-                    decoderReuseEvaluation: DecoderReuseEvaluation?,
-                ) {
-                    AudioPipeline.recordInput(
-                        sampleRate = format.sampleRate,
-                        channelCount = format.channelCount,
-                        pcmEncoding = format.pcmEncoding,
-                    )
-                }
-
-                /**
-                 * The only measurement behind the buffer parameters.
-                 *
-                 * `bufferMs` separates a short decoder hiccup from a storage stall, and
-                 * that distinction is what decides whether `MIN_BUFFER_MS` or the byte
-                 * cap is the term to change. Fires only on an actual underrun.
-                 */
-                override fun onAudioUnderrun(
-                    eventTime: AnalyticsListener.EventTime,
-                    bufferSize: Int,
-                    bufferSizeMs: Long,
-                    elapsedSinceLastFeedMs: Long,
-                ) {
-                    AudioPipeline.recordUnderrun(bufferSize, bufferSizeMs, elapsedSinceLastFeedMs)
-                }
-            },
-        )
-
-        // Playback errors used to be silent: ExoPlayer stopped and the UI just
-        // looked "paused". The classification keeps them attributable: a stuck player
-        // arrives as ERROR_CODE_UNEXPECTED with a StuckPlayerException in its cause,
-        // and logging only the code would file it under "unknown" forever.
-        //
-        // Nothing here retries. ExoPlayer does not retry by itself either, and the one
-        // case where a retry would be actively harmful is exactly the one this
-        // classification exists for (see PlaybackFailure.autoRetryAllowed).
-        player.addListener(object : Player.Listener {
-            override fun onPlayerError(error: PlaybackException) {
-                val failure = classifyPlaybackFailure(
-                    errorCodeName = error.errorCodeName,
-                    stuck = stuckDetailOf(error),
-                )
-                Log.e(
-                    TAG,
-                    "playback error ${failure.describe()} " +
-                        "autoRetry=${failure.autoRetryAllowed} " +
-                        "pos=${player.currentPosition}ms " +
-                        "media=${player.currentMediaItem?.mediaId} " +
-                        "cause=${error.cause}",
-                )
-            }
-        })
-
+        // 从前这台播放器是在这里 new 的，于是"能不能播"取决于"服务能不能起来"：
+        // 后台 startService 被禁、服务随绑定生死、会话握手失败无人可见 —— 三种
+        // 失败都表现成同一句话"点了没反应"。播放器既然只有一个进程在用，所有权
+        // 就该在进程；服务只是它的系统集成外壳。
+        val enginePlayer = container?.playback?.player
+        if (enginePlayer == null) {
+            // 引擎在 Application 里装配，拿不到说明装配错了。此时起前台服务既没
+            // 意义也会把问题藏起来，直接退出并留痕。
+            SessionTrace.record(this, "service onCreate: no playback engine")
+            stopSelf()
+            return
+        }
+        playerRef = enginePlayer
+        // 下面沿用局部名字：这一段之后的所有代码（监听器、浏览器树、会话）都按
+        // `player` 引用同一台播放器。
+        val player = enginePlayer
         // Snapshot writes. Only a timeline change can move the item list itself, so only
         // that path re-encodes every id; a track change writes the cursor, which now
         // shares the position store's small file instead of rewriting the id list.
-        player.addListener(object : Player.Listener {
+        val playbackListener = object : Player.Listener {
             override fun onTimelineChanged(timeline: Timeline, reason: Int) {
                 queueSnapshotPolicy.onTimelineChanged()
                 serviceScope.launch { persistQueue(player) }
@@ -968,6 +920,8 @@ class PlaybackService : MediaLibraryService() {
                 // A ramp for the previous track must not keep writing.
                 val gainGeneration = ++replayGainGeneration
                 serviceScope.launch { applyReplayGain(player, gainGeneration) }
+                // 收藏是逐曲的：换曲后系统控件上的心形必须跟着换。
+                publishFavoriteButtonForCurrentTrack()
             }
 
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
@@ -1013,7 +967,10 @@ class PlaybackService : MediaLibraryService() {
             override fun onRepeatModeChanged(repeatMode: Int) {
                 serviceScope.launch { persistQueue(player, QueueSnapshotScope.CURSOR) }
             }
-        })
+        }
+
+        player.addListener(playbackListener)
+        attachedListener = playbackListener
 
         // Media3's default artwork loader reads the URI over a DataSource, which
         // cannot serve embedded cover art; the session therefore needs a loader that
@@ -1039,16 +996,103 @@ class PlaybackService : MediaLibraryService() {
             ),
         )
 
-        mediaSession = MediaLibrarySession.Builder(this, player, sessionCallback)
-            .setSessionActivity(sessionActivity())
-            .setBitmapLoader(loader)
-            .build()
+        mediaSession = try {
+            MediaLibrarySession.Builder(this, player, sessionCallback)
+                .setSessionActivity(sessionActivity())
+                .setBitmapLoader(loader)
+                .build()
+        } catch (error: RuntimeException) {
+            // 这一步抛出来会带走整个进程，而行凶现场只存在于 Log 里 —— 记一行
+            // 落盘的，下一次启动时界面上能看见它走了多远。
+            SessionTrace.record(this, "session build failed ${error.javaClass.simpleName}: ${error.message}")
+            throw error
+        }
+        SessionTrace.record(this, "session ready id=${mediaSession?.id}")
 
         // 只有已经在播时才启动：暂停着创建服务不该凭空开一个每十五秒醒一次的循环。
         // 之后由 `onIsPlayingChanged` 启停。
         if (player.isPlaying) startSnapshotTicker()
         replayGainReader = ReplayGainReader(this)
+
+        // 服务可能是"播放已经开始之后"才起来的：播放器归进程，起播不再等服务。
+        // 那一刻已经错过的转场必须在这里补一次，否则快照不落盘、ReplayGain 不生效，
+        // 用户下次打开时看到的还是上一次的进度。
+        if (player.mediaItemCount > 0) {
+            serviceScope.launch { persistQueue(player) }
+            val generation = ++replayGainGeneration
+            serviceScope.launch { applyReplayGain(player, generation) }
+        }
+
+        // 系统媒体控件（Android 13+ 的播放面板）里的收藏按钮。先把当前曲目的状态
+        // 推一次，再由 DataStore 的流接管：界面里的心形与这里写的是同一个文件。
+        publishFavoriteButtonForCurrentTrack()
+        val userData = container?.userData
+        if (userData != null) {
+            serviceScope.launch {
+                userData.data.collect { data ->
+                    favoriteIds = data.favorites.toSet()
+                    publishFavoriteButtonForCurrentTrack()
+                }
+            }
+        }
     }
+
+    /**
+     * Re-publishes the favourite button whenever the flag it should show changes.
+     *
+     * `setMediaButtonPreferences` replaces the whole list and the platform re-reads it for
+     * every controller *and* the media notification, so the state is diffed here first: a
+     * track change that keeps the same flag would otherwise re-send an identical list.
+     *
+     * Failures are logged, not thrown: this runs from a DataStore collector and from
+     * `onMediaItemTransition`, and neither may take playback down because the platform
+     * rejected a button list.
+     */
+    private fun publishFavoriteButton(favorited: Boolean) {
+        if (favoriteButtonState == favorited) return
+        val session = mediaSession ?: return
+        favoriteButtonState = favorited
+        runCatching { session.setMediaButtonPreferences(listOf(favoriteButton(favorited))) }
+            .onFailure {
+                // Let the next change attempt it again instead of silently sticking.
+                favoriteButtonState = null
+                Log.w(TAG, "media button preferences rejected", it)
+            }
+    }
+
+    /**
+     * The flag for whatever is playing right now.
+     *
+     * `mediaId` is the track id as a string (see `toMediaItem`), which is also the key
+     * `UserDataStore` keeps. No current item means "not favourited": the button is not
+     * useful then, but it must still render something rather than keep the previous track's
+     * state.
+     */
+    private fun publishFavoriteButtonForCurrentTrack() {
+        val trackId = mediaSession?.player?.currentMediaItem?.mediaId?.toLongOrNull()
+        publishFavoriteButton(trackId != null && trackId in favoriteIds)
+    }
+
+    /**
+     * One heart for the media button preferences.
+     *
+     * The filled/outline pair is two drawables rather than one icon plus a tint because the
+     * system controls render the resource as given; there is no tint slot to drive.
+     * `SLOT_OVERFLOW` is the only custom slot the platform is guaranteed to render — the
+     * predefined slots are taken by the transport controls themselves.
+     */
+    private fun favoriteButton(favorited: Boolean): CommandButton =
+        // media3 1.11 把无参 `Builder()` 与 `setIconResId` 都标成 deprecated，推荐的是
+        // 带图标的构造器：图标在构造时就定下，后续 setter 不再改它。
+        CommandButton.Builder(
+            if (favorited) R.drawable.ic_session_favorite_on else R.drawable.ic_session_favorite,
+        )
+            .setSessionCommand(FAVORITE_COMMAND)
+            .setDisplayName(
+                getString(if (favorited) R.string.session_unfavorite else R.string.session_favorite),
+            )
+            .setSlots(CommandButton.SLOT_OVERFLOW)
+            .build()
 
     /**
      * Applies the current track's ReplayGain correction as a scalar volume.
@@ -1115,8 +1159,22 @@ class PlaybackService : MediaLibraryService() {
         }
     }
 
-    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? =
-        mediaSession
+    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? {
+        val session = mediaSession
+        // 返回 null 就是 media3 的拒绝路径：`MediaSessionServiceStub.connect` 会直接
+        // 断开控制器，客户端只拿到一句 "Session rejected the connection request."，
+        // 而且此后每次连接都被拒 —— 界面上就是"点歌没反应、播放器也不出现"。
+        // 走到这里说明 onCreate 没把会话建起来、或者它已经被 onDestroy 释放。
+        // 会话还在但已释放的情况判断不了（`isReleased` 是包内可见），所以下面
+        // 只记 null 这一支，释放由 onDestroy 那一行自己说话。
+        if (session == null) {
+            SessionTrace.record(
+                this,
+                "onGetSession rejected session=null player=${playerRef != null}",
+            )
+        }
+        return session
+    }
 
     /**
      * Writes the last position before the task disappears, then stops the service if
@@ -1161,7 +1219,7 @@ class PlaybackService : MediaLibraryService() {
         // reserves memory for a restart that may never come — and a restart is a
         // deliberate user action that can afford the reallocation.
         if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND && !isPlaybackActive()) {
-            releaseBufferPool()
+            container?.playback?.releaseBufferPool()
         }
     }
 
@@ -1187,36 +1245,32 @@ class PlaybackService : MediaLibraryService() {
      * target size anyway.
      */
     private fun isPlaybackActive(): Boolean {
-        val player = mediaSession?.player ?: return false
+        val player = playerRef ?: return false
         val state = player.playbackState
         if (state == Player.STATE_IDLE || state == Player.STATE_ENDED) return false
         return player.playWhenReady || player.isPlaying
     }
 
-    /**
-     * Returns every free segment to the heap.
-     *
-     * `setTargetBufferSize(0)` both lowers the target and triggers `trim()`, which
-     * drops the pool to zero segments. [DefaultLoadControl] sets the real target
-     * again on the next `onTracksSelected`, so this is a reversible release rather
-     * than a permanent shutdown.
-     */
-    private fun releaseBufferPool() {
-        bufferAllocator?.setTargetBufferSize(0)
-    }
-
-    override fun onDestroy() {
+     override fun onDestroy() {
+        SessionTrace.record(
+            this,
+            "service onDestroy session=${mediaSession != null}" +
+                " controllers=${mediaSession?.connectedControllers?.size ?: -1}",
+        )
+        // 必须在拆会话之前判定：这一句决定要不要把缓冲池还给内核。
+        val stillPlaying = isPlaybackActive()
         stopSnapshotTicker()
         serviceScope.cancel()
-        mediaSession?.let { session ->
-            session.player.release()
-            session.release()
-        }
+        attachedListener?.let { listener -> playerRef?.removeListener(listener) }
+        attachedListener = null
+        // 播放器不在这里释放：它归进程（[PlaybackEngine]）。会话只是它的一个视图，
+        // 释放会话不能带走播放器 —— 否则服务一停，正在放的歌就断了。
+        mediaSession?.release()
         mediaSession = null
+        playerRef = null
         libraryTree = null
         replayGainReader = null
-        releaseBufferPool()
-        bufferAllocator = null
+        if (!stillPlaying) container?.playback?.releaseBufferPool()
         artworkLoader?.release()
         artworkLoader = null
         super.onDestroy()
@@ -1224,6 +1278,17 @@ class PlaybackService : MediaLibraryService() {
 
     private companion object {
         const val TAG = "PlaybackService"
+
+        /**
+         * Session command behind the favourite button in the system media controls.
+         *
+         * A custom command rather than a player command: media3 has no favourite command,
+         * and a `Player` command would imply queue semantics the flag does not have. The one
+         * instance is reused for the button, for the available command set and by the
+         * handler, because media3 matches availability by `commandCode`.
+         */
+        val FAVORITE_COMMAND =
+            SessionCommand("com.milan.music.session.TOGGLE_FAVORITE", Bundle.EMPTY)
 
         /**
          * How far either side of the current item the resumption window reaches.
@@ -1260,16 +1325,13 @@ class PlaybackService : MediaLibraryService() {
         )
 
         /**
-         * Buffer floor, in both dimensions: the time form feeds the delegate, the
-         * microsecond form is what keeps the byte cap from starving the buffer.
+         * 解析队列元数据的上限。
+         *
+         * `setMediaItems` 要等 `onAddMediaItems` 的 future 才把条目落进会话，悬住
+         * 就等于"队列一直没有"——播放器不出现、点歌没反应，日志里只有一行"还没解析完"。
+         * 8 秒后放弃补全，用原始条目入队（能播，通知栏少了专辑信息）。
+         * 万首级的曲库会撞上它，这是刻意的取舍：宁可少一行专辑名，不能没有播放器。
          */
-        const val MIN_BUFFER_MS = 15_000
-
-        /**
-         * Upper bound of the time-based window. The byte ceiling in
-         * [ByteCappedLoadControl] usually closes first on high-bitrate files; this
-         * stays as the bound for low-bitrate ones, where 30 s costs almost nothing.
-         */
-        const val MAX_BUFFER_MS = 30_000
+        const val QUEUE_METADATA_TIMEOUT_MS = 8_000L
     }
 }
