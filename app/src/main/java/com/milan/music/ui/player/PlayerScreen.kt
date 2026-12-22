@@ -141,6 +141,15 @@ private val ProgressStartInset = PlayerSidePadding
 private val ProgressEndInset = 42.dp
 
 /**
+ * 歌名相对艺人名的视觉左移量。
+ *
+ * 歌名（24sp）和艺人名（13sp）布局上已经同起点，但字形左侧的 side bearing 随字号等比
+ * 放大：大字号那行的墨迹起点更靠右，看起来就是歌名比歌手偏了一点。只把歌名整行左移
+ * 1dp 做视觉对齐，艺人名不动；两者同在一个 Column 里，后续改字号时一并复核这里。
+ */
+private val TitleOpticalNudge = (-1).dp
+
+/**
  * 封面下缘与标题之间的距离：色场先裸一段，标题才不贴在图上。
  *
  * 59dp = 30dp 起步 + 20px（≈9dp，用户第一次要求"整体下移 20px"）+ 20dp（第二次
@@ -428,9 +437,13 @@ internal fun PlayerScreen(
         // activity's default handler and finish the app. The re-entry guard
         // belongs inside the callback instead.
         PredictiveBackHandler { progress ->
-            if (isSettling.value) return@PredictiveBackHandler
+            // 重入保护必须放在收集**内部**：activity-compose 1.13 的
+            // ComposePredictiveBackHandler 在回调正常返回却没有订阅 progress flow 时，
+            // 会抛 IllegalStateException("You must collect the progress flow")。
+            // 以前这里在最外层直接 return，第二次返回键落在 240ms 退场动画里就崩。
             try {
                 progress.collect { event ->
+                    if (isSettling.value) return@collect
                     val isIntermediate = event.progress > 0f && event.progress < 1f
                     if (isIntermediate) {
                         offsetY.set(event.progress * sheetHeightPx.floatValue)
@@ -443,10 +456,17 @@ internal fun PlayerScreen(
                 // 在当前协程里 await：这个 catch 拿到的已经是一个被取消的协程，第一帧
                 // 就会抛 CancellationException，位移留在原地 —— 预测式返回松手后播放页
                 // 卡在半途，只剩一半在屏幕上。
-                offsetY.animateTo(0f, MilanMotion.Sheet)
+                //
+                // 已经在退场时不能再拉回来：这次手势已被忽略，由第一次退场继续接管。
+                if (!isSettling.value) {
+                    offsetY.animateTo(0f, MilanMotion.Sheet)
+                }
                 throw cancellation
             }
-            dismissToHome()
+            // 退场动画已经启动时忽略这次手势的提交，不重复触发 dismissToHome。
+            if (!isSettling.value) {
+                dismissToHome()
+            }
         }
 
         // 封面顶到屏幕最上面。照片按自身比例铺满宽度（高 = 页宽 × 源图比例，零裁零拉），
@@ -761,6 +781,7 @@ private fun PlayerTransport(
                 Column {
                     Text(
                         text = if (item == null) stringResource(R.string.player_nothing_playing) else item.titleText(),
+                        modifier = Modifier.offset(x = TitleOpticalNudge),
                         style = MaterialTheme.typography.headlineSmall,
                         color = OnDark,
                         maxLines = 1,

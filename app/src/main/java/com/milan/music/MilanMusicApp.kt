@@ -1,6 +1,7 @@
 package com.milan.music
 
 import android.app.Application
+import com.milan.music.diag.CrashTrace
 import com.milan.music.diag.ExitReasonReporter
 import com.milan.music.diag.MemoryBaseline
 import com.milan.music.di.AppContainer
@@ -15,6 +16,9 @@ class MilanMusicApp : Application() {
     @OptIn(ExperimentalHazeApi::class)
     override fun onCreate() {
         super.onCreate()
+        // 最早安装：这样容器装配、Compose 首帧和服务启动里的任何未捕获异常都会
+        // 先落盘再交给系统。取值发生在任何业务代码之前。
+        CrashTrace.install(this)
         container = AppContainer(this)
 
         // Glass 的平台 backdrop 是实验性却唯一"完整"的渲染路径：折射、模糊、色散、

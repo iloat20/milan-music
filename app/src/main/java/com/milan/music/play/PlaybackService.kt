@@ -855,6 +855,39 @@ class PlaybackService : MediaLibraryService() {
         return super.onBind(intent)
     }
 
+    /**
+     * 控制器的"确保宿主在跑"每次都会走到这里。
+     *
+     * 控制器可能只是想让服务确认一下通知还在（[PlayerController.ensureSessionHost] /
+     * [PlayerController.onUiStarted] 都是普通 `startService`）：借这次机会让 media3
+     * 重算一遍通知 —— 用户把媒体控件划掉、或系统把通知收起之后，不需要等下一次切歌，
+     * 回到应用/重新请求宿主时就会被挂回去。
+     *
+     * **只响应普通启动意图**（无 action、无 extras）。media3 自己在 `startForeground`
+     * 里会反复 `startForegroundService(startSelfIntent)`（带 uid extra），那条路径再
+     * 触发通知刷新会和 `startForeground` 形成无限往返。
+     */
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val result = super.onStartCommand(intent, flags, startId)
+        val fromController = intent != null &&
+            intent.action == null &&
+            (intent.extras == null || intent.extras!!.isEmpty)
+        if (fromController) refreshSystemNotification()
+        return result
+    }
+
+    /**
+     * 让 media3 重新评估一遍通知（显示/移除、前台状态、被划掉后重新挂回）。
+     *
+     * 播放中调用时 `shouldShowNotification` 恒为 true，所以它也是"播放器从通知栏
+     * 消失后把它找回来"的唯一入口；会话还没建好时直接跳过。
+     */
+    private fun refreshSystemNotification() {
+        if (mediaSession == null) return
+        runCatching { triggerNotificationUpdate() }
+            .onFailure { Log.w(TAG, "notification refresh failed", it) }
+    }
+
     override fun onUnbind(intent: Intent?): Boolean {
         // 服务是被"最后一个客户端解绑"带走的，还是被别人 stop 掉的，这里的区别就是
         // 有没有这一行。media3 在 onDestroy 里会断开所有还挂着的控制器 —— 如果客户端
@@ -922,6 +955,8 @@ class PlaybackService : MediaLibraryService() {
                 serviceScope.launch { applyReplayGain(player, gainGeneration) }
                 // 收藏是逐曲的：换曲后系统控件上的心形必须跟着换。
                 publishFavoriteButtonForCurrentTrack()
+                // 切歌是刷新系统控件最自然的一拍：被划掉的通知在这里重新挂回。
+                refreshSystemNotification()
             }
 
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
@@ -940,6 +975,9 @@ class PlaybackService : MediaLibraryService() {
                     // must not be made to compete with a cursor walk.
                     container?.playbackStartGate?.markAudible()
                     startSnapshotTicker()
+                    // 真正出声的这一刻再确认一次通知在前台：如果上一次更新恰好被系统
+                    // 拒绝（后台启动受限），这里在播放状态上重试一次。
+                    refreshSystemNotification()
                 } else {
                     stopSnapshotTicker()
                 }
@@ -1007,7 +1045,19 @@ class PlaybackService : MediaLibraryService() {
             SessionTrace.record(this, "session build failed ${error.javaClass.simpleName}: ${error.message}")
             throw error
         }
+        // 必须显式注册到服务：media3 只在外部控制器来连接时（`onGetSession` 返回会话
+        // 那条路径）自动 `addSession`。界面已经不再绑定 `MediaController`（播放器归
+        // 进程），没人来连，服务就不认识这个会话 —— `MediaNotificationManager` 永远
+        // 拿不到它，媒体通知不会创建、`startForeground` 不会调用，`triggerNotificationUpdate`
+        // 也只能在空会话表上空转。结果是歌照放（ExoPlayer 在进程里），但切到别的
+        // 应用后系统的媒体控件卡片显示"未在播放"（2026-12-15 真机截图）。
+        mediaSession?.let { session ->
+            addSession(session)
+            SessionTrace.record(this, "session added id=${session.id}")
+        }
         SessionTrace.record(this, "session ready id=${mediaSession?.id}")
+        // 告诉控制器宿主已经就位：服务被系统回收后由它按退避重试把会话拉回来。
+        container?.player?.onSessionHostStarted()
 
         // 只有已经在播时才启动：暂停着创建服务不该凭空开一个每十五秒醒一次的循环。
         // 之后由 `onIsPlayingChanged` 启停。
@@ -1082,12 +1132,17 @@ class PlaybackService : MediaLibraryService() {
      * predefined slots are taken by the transport controls themselves.
      */
     private fun favoriteButton(favorited: Boolean): CommandButton =
-        // media3 1.11 把无参 `Builder()` 与 `setIconResId` 都标成 deprecated，推荐的是
-        // 带图标的构造器：图标在构造时就定下，后续 setter 不再改它。
-        CommandButton.Builder(
-            if (favorited) R.drawable.ic_session_favorite_on else R.drawable.ic_session_favorite,
-        )
+        // `Builder(int)` 的参数是 media3 的图标**常量**（ICON_HEART_FILLED 之类），不是
+        // drawable 资源 ID：传 R.drawable.* 时它查不到对应常量，iconResId 留在 0；
+        // 通知控制器连接后 `createPlaybackStateCompat` 会用该按钮构建平台
+        // `CustomAction`，iconResId=0 直接抛 IllegalArgumentException 闪退
+        //（2026-12-15 vc101 真机堆栈）。自定义 drawable 走 Builder(ICON_UNDEFINED) +
+        // setCustomIconResId；无参 Builder() 在 media3 1.11 已废弃，编译会报 deprecation。
+        CommandButton.Builder(CommandButton.ICON_UNDEFINED)
             .setSessionCommand(FAVORITE_COMMAND)
+            .setCustomIconResId(
+                if (favorited) R.drawable.ic_session_favorite_on else R.drawable.ic_session_favorite,
+            )
             .setDisplayName(
                 getString(if (favorited) R.string.session_unfavorite else R.string.session_favorite),
             )
@@ -1259,6 +1314,7 @@ class PlaybackService : MediaLibraryService() {
         )
         // 必须在拆会话之前判定：这一句决定要不要把缓冲池还给内核。
         val stillPlaying = isPlaybackActive()
+        val controller = container?.player
         stopSnapshotTicker()
         serviceScope.cancel()
         attachedListener?.let { listener -> playerRef?.removeListener(listener) }
@@ -1270,6 +1326,9 @@ class PlaybackService : MediaLibraryService() {
         playerRef = null
         libraryTree = null
         replayGainReader = null
+        // 服务可能是在播放中被系统回收的：控制器据此重新请求宿主（退避重试），
+        // 否则声音继续、通知栏却一直空着，直到用户手动回到应用。
+        controller?.onSessionHostStopped()
         if (!stillPlaying) container?.playback?.releaseBufferPool()
         artworkLoader?.release()
         artworkLoader = null

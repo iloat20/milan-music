@@ -112,6 +112,7 @@ import com.milan.music.R
 import com.milan.music.data.model.SortMode
 import com.milan.music.data.model.Track
 import com.milan.music.di.AppContainer
+import com.milan.music.diag.CrashTrace
 import com.milan.music.diag.SessionTrace
 import com.milan.music.ui.components.MiniPlayer
 import com.milan.music.ui.components.SearchGlyph
@@ -236,6 +237,9 @@ fun HomeScreen(
     LaunchedEffect(sessionError) {
         sessionTrace = if (sessionError != null) SessionTrace.read(context) else null
     }
+    // 上一次进程的未捕获异常栈（读后即清）：没有 crash 对话框的机型上，这里是
+    // 唯一能看到"为什么闪退"的地方。正常启动时为 null，不占位、不显示。
+    val crashTrace = remember(context) { CrashTrace.take(context) }
 
     var hasAudioPermission by remember {
         mutableStateOf(
@@ -588,17 +592,21 @@ fun HomeScreen(
             //
             // 只有存在**当前**失败时才显示（见上面 sessionTrace 的说明）。停歌之后
             // 服务正常回收不算故障，界面该是干净的。
-            val detail = sessionError?.let { sessionTrace ?: it }
-            if (!playerVisible && detail != null) {
+            val detail = crashTrace ?: sessionError?.let { sessionTrace ?: it }
+            if (detail != null && (crashTrace != null || !playerVisible)) {
                 Text(
                     text = detail,
-                    color = MaterialTheme.colorScheme.error,
+                    color = if (crashTrace != null) Color.White else MaterialTheme.colorScheme.error,
                     style = MaterialTheme.typography.labelSmall,
-                    textAlign = TextAlign.Center,
-                    maxLines = 8,
+                    textAlign = TextAlign.Start,
+                    maxLines = if (crashTrace != null) 18 else 8,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier
                         .fillMaxWidth()
+                        .background(
+                            if (crashTrace != null) Color.Black.copy(alpha = 0.72f) else Color.Transparent,
+                            RoundedCornerShape(10.dp),
+                        )
                         .padding(horizontal = 8.dp, vertical = 6.dp),
                 )
             }

@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.BlurredEdgeTreatment
 import androidx.compose.ui.draw.blur
@@ -25,9 +26,7 @@ import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.blur.BlurRadiusSpec
 import androidx.compose.ui.graphics.blur.BlurStop as RadiusStop
-import androidx.compose.ui.graphics.drawscope.DrawScope
-import androidx.compose.ui.graphics.drawscope.scale
-import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
@@ -37,9 +36,8 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
-import kotlin.math.ceil
-import kotlin.math.floor
 import kotlin.math.roundToInt
 
 /**
@@ -103,26 +101,23 @@ internal val BlurRamp: List<BlurStop> = listOf(
 /**
  * 向上**绘制溢出**的高度：**等于最大模糊半径（34dp）**。这不是过渡带。
  *
- * 第 82 批曾把它归零（用户要求取消封面侧那条模糊带），第 84 批恢复成 34dp 但
- * **含义完全变了**：它不是"阶梯盖住封面的那一段"，而是给模糊图层留的出血边 ——
- * 图层的顶边落在镜面线以上 34dp 处，那里的内容**什么都不画**（见 [RampLayerContent]），
- * 所以封面一个像素都不会糊，视觉上完全没有变化。2026-12-10 换成单层渐进模糊后
- * 同一条几何继续有效：出血的是**那一个**图层，不是四个。
+ * 第 82 批曾把它归零（用户要求取消封面侧那条模糊带），第 84 批恢复成 34dp 作为
+ * 模糊图层的出血边：图层的顶边落在镜面线以上 34dp 处，模糊核就不会被图层边缘截断。
+ * 2026-12-10 换成单层渐进模糊后同一条几何继续有效：出血的是**那一个**图层，不是四个。
  *
- * 为什么非要出血（2026-10-27 真机）：
+ * ## 2026-12-15：出血区不再留空，改回画封面本体
  *
- * 归零之后图层的顶边正好压在镜面线上。`Modifier.blur(Rectangle)` 在图层边缘会掉
- * alpha，而那条边一侧是封面、一侧是倒影，缺口就成了一条横贯全宽的黑线 ——
- * 873×1920 截图实测 y 957~962 亮度 1~4、两侧 90~105，中心正落在镜面线
- * （对称扫描 y=959）。同样是这张图，第 54~81 批的旧版截图在同一位置是平滑过渡到
- * 背景，**没有这条线**，所以它就是"边缘落在镜面线"带来的。
+ * 出血区留空（"那里什么都不画，露出来的就是封面本体"）在 4 层离屏时代成立，因为
+ * 接缝处半径 0 的那一层单独绘制、权重 1，其余层的核够不到镜面线上方。单层渐进模糊
+ * 不行：**同一个图层里**贴缝那几行的模糊核会去取样镜面线上方的像素 —— 留空就是透明，
+ * 混进来的透明把 alpha 稀释掉，底下的暗色场透出来，在接缝处形成一条横贯全宽的暗线
+ * （用户 2026-12-15 截图实测：镜面线附近整行亮度从 ~185 掉到 ~95，宽约 2.5dp）。
  *
- * 之前溢出 128dp 时缺口落在封面上方，那里画的是封面自己的行（逐像素同源），
- * 缺口露出来也是同样的像素，所以隐形。现在出血区留空，缺口露的是封面本体 —— 同样
- * 隐形，而且不需要在封面上重叠任何东西。
- *
- * **出血量必须 ≥ 最大模糊半径**：否则最糊那档的模糊核仍然跨过镜面线，
- * 边缘衰减会落在可见区里。`ReflectionLayersTest` 守这条等式。
+ * 现在出血区里画的是**封面本体**（与封面框里的 `Image` 同一张位图、同一取景、同一整数
+ * 落点，见 [RampLayerContent]）：镜面线以上是封面的最后 34dp、以下是它的严格镜像，
+ * 整层没有透明像素，模糊核怎么取样 alpha 都是 1；出血区与封面逐像素重合，叠在封面
+ * 上也不会有重影或接缝。出血量仍必须 ≥ 最大模糊半径，否则最糊那档的核会越出图层
+ * 顶边、被 Clamp 重新归一化（`ReflectionLayersTest` 守这条等式）。
  */
 internal val CoverRamp: Dp = BlurRamp.maxOf { it.radius }
 
@@ -311,8 +306,9 @@ internal fun progressiveStops(bottom: Dp, bleed: Dp = CoverRamp): List<RadiusSto
  *  · API ≤30：不走这里，[CoverReflection] 用 48px 镜像位图。
  *
  * `edgeTreatment` 必须是 `Rectangle`（与旧实现一致）：`Unbounded` 会把模糊核
- * 画出图层边界，出血区的留空逻辑会被破坏。边缘掉 alpha 的问题由 [CoverRamp]
- * 出血吸收，等式见 `ReflectionLayersTest`。
+ * 画出图层边界，出血区的裁切与封面逐像素重合的前提都会被破坏。边缘掉 alpha 的问题
+ * 由 [CoverRamp] 的出血吸收（出血区里是封面本体，不是透明），等式见
+ * `ReflectionLayersTest`。
  */
 private fun Modifier.reflectionBlur(progressive: Boolean, bottom: Dp): Modifier =
     if (progressive) {
@@ -387,8 +383,9 @@ private fun Modifier.overlayOnly(drawHeight: Dp): Modifier =
  * 倒影，一个组件画完。
  *
  * **坐标系原点就是镜面线**：调用点必须把它放在封面框底（`CoverLayout.heroHeight`）上，
- * 组件向下铺满整页。它会向上多画 [CoverRamp]（= 最大模糊半径）**但那里不画内容** ——
- * 纯粹是给图层边缘留的出血，封面从顶到底仍然是自己的本体，一个字都不糊。
+ * 组件向下铺满整页。它会向上多画 [CoverRamp]（= 最大模糊半径）作为给模糊图层的出血，
+ * 出血区里画的是**与封面框逐像素重合的封面本体**（2026-12-15 起）—— 封面看不出一丝
+ * 变化，但模糊核在接缝附近取样到的是实心像素，不会把接缝处 alpha 稀释成暗线。
  *
  * 画在 Column 里（封面之后、控件之前）是这个组件唯一的工作位置：倒影被歌曲信息与
  * 控制压住 —— 文字永远在最上层，不会像上一版那样被 0.9 alpha 的倒影盖成一片洗白。
@@ -493,7 +490,6 @@ internal fun CoverReflection(
                     cover = cover,
                     band = band,
                     heroHeight = heroHeight,
-                    height = height,
                     contentScale = contentScale,
                 )
             }
@@ -511,32 +507,61 @@ internal fun CoverReflection(
 }
 
 /**
- * 封面位图在「框 873 × heroH」里的实际放缩与偏移 —— 与 `HeroContentScale` 逐字同源。
+ * 整张封面位图在倒影节点里的落点（节点像素坐标）—— **与封面框里的 `Image` 同源**。
  *
- * [offsetX] 通常为负（铺满时横向溢出、左右对称裁掉），[offsetY] 恒为 0（TopCenter）。
- * 把这两个数算出来，才能在画布上**按像素**定位封面与倒影，而不是把定位交给
- * `Image` 的 `contentScale` + `alignment`。
+ * 取景链照抄 `PainterNode`：`ContentScale.computeScaleFactor` → 落点尺寸取整 →
+ * `Alignment.align` 取整。于是出血区里重画的封面与上方封面 Image 落在同一批像素上
+ * （节点顶在屏幕上的位置是 `heroFramePx - seamPx`，[top] 加上它正好回到封面框的
+ * 原点），叠在镜面线以上看不出第二层；镜面线以下则把**同一张位图**绕镜面线翻折，
+ * 接缝两侧是同一张位图的相邻行。
+ *
+ * [top] 是**未裁剪**的落点：封面框顶在镜面线上方 [heroFramePx]，所以它通常是负的，
+ * 由绘制方裁到节点范围里（见 [RampLayerContent]）。
  */
-internal data class CoverFit(
-    val scaleX: Float,
-    val scaleY: Float,
-    val offsetX: Float,
-    val offsetY: Float,
+internal data class CoverPlacement(
+    val left: Int,
+    val top: Int,
+    val width: Int,
+    val height: Int,
 )
 
-/** 由 `ContentScale.computeScaleFactor` 的结果推出框内偏移（TopCenter 取景）。 */
-internal fun coverFit(
+/** 按 `Image` 的实际绘制路径算出封面在节点里的整数落点，见 [CoverPlacement]。 */
+internal fun coverPlacement(
+    coverWidth: Int,
+    coverHeight: Int,
+    nodeWidth: Int,
+    heroFramePx: Int,
+    seamPx: Int,
     scaleX: Float,
     scaleY: Float,
-    srcWidth: Int,
-    srcHeight: Int,
-    dstWidth: Float,
-): CoverFit = CoverFit(
-    scaleX = scaleX,
-    scaleY = scaleY,
-    offsetX = (dstWidth - srcWidth * scaleX) / 2f,
-    offsetY = 0f,
-)
+    alignment: Alignment,
+): CoverPlacement {
+    val dst = IntSize(
+        (coverWidth * scaleX).roundToInt(),
+        (coverHeight * scaleY).roundToInt(),
+    )
+    val offset = alignment.align(dst, IntSize(nodeWidth, heroFramePx), LayoutDirection.Ltr)
+    return CoverPlacement(
+        left = offset.x,
+        top = seamPx - heroFramePx + offset.y,
+        width = dst.width,
+        height = dst.height,
+    )
+}
+
+/**
+ * 同一张位图绕镜面线 `y = seamPx` 翻折后的纵向范围，返回 `(上边界..下边界)` 两个边界
+ * （节点像素坐标，下边界是排他的）。
+ *
+ * 封面框在节点里占 `[seamPx - heroFramePx, seamPx]`，翻折是 `y ↦ 2·seamPx − y`：
+ * 框底（封面最底一行）落在 `seamPx`，整幅镜像落在 `[seamPx, seamPx + heroFramePx]`。
+ * **上下都不能多画 1px**：2026-12-15 之前的写法是 `floor(dstTop)` 加
+ * `ceil(dstHeight) + 1`，把镜像整体上移 1px、纵向多拉 1px，接缝两侧的内容对不齐；
+ * 现在落点是整数像素、高度就是 `placement.height`，没有取整补丁。绘制时再裁到
+ * `[seamPx, 节点底]`，因此超过镜面线的部分（竖版封面比框高）不会盖到封面上。
+ */
+internal fun mirrorBounds(placement: CoverPlacement, seamPx: Int): IntRange =
+    (2 * seamPx - (placement.top + placement.height))..(2 * seamPx - placement.top)
 
 /**
  * 节点第 [nodeY] 行对应封面框里的第几行（框内坐标，0 = 封面顶、[heroHeight] = 镜面线）。
@@ -550,99 +575,92 @@ internal fun coverRowAt(nodeY: Float, band: Float, heroHeight: Float): Float =
     else heroHeight - (nodeY - band)
 
 /**
- * 一层阶梯的内容：镜面线以上 [band] 留空，以下画镜像。
+ * 一层阶梯的内容：出血区画封面本体，镜面线以下画整张封面的镜像。
  *
- * **用画布按像素画，不用 `Image`。** 上一版把定位交给 `Image` 的 `contentScale` +
+ * **用画布按像素画，不用 `Image` 摆位。** 上一版把定位交给 `Image` 的 `contentScale` +
  * `BottomCenter`：那条路径的正确性依赖"缩放后的位图高度恰好等于节点高度"，源图一竖
  * （裁切量不为 0）这个前提就破了 —— 倒影会整体上下滑一截，把封面的**中段**搬进过渡带。
  * 2026-10-23 真机就是这么"封面出现两次"的：过渡带里出现倒着的面具、倒着的 SWING 和
  * 倒着的脸，而原图对应那几行只是衬衫和背景。
  *
- * 现在只画镜像：[band] 处取到 [heroHeight]（封面最底一行），往下严格逐行退回。
- * 翻折用 `translate(0, 2·band) · scale(1, -1)` 绕镜面线做，不经过任何 layout 节点 ——
- * 偏移量为 0，没有可以"滑掉"的自由度。
+ * 翻折用 `translate(0, 2·seam) · scale(1, -1)` 绕镜面线做，不经过任何 layout 节点 ——
+ * 偏移量为 0，没有可以"滑掉"的自由度。画的是**整张位图**（不做行数裁剪、不取整源矩形），
+ * 所以镜像与封面是同一套采样：镜面线处是封面框底那一行，往下严格逐行退回。
  *
- * 第 82 批把 [band] 归零（封面侧不留模糊），第 84 批把 [band] 变成纯出血 ——
- * 那时上半段本来是"把封面的最后 band 行原样画一遍"，现在**不画了**：
+ * ## 2026-12-15：出血区重新填上封面（见 [CoverRamp]）
  *
- *  · 出血区必须存在（否则图层边缘落在镜面线上，见 [CoverRamp]）；
- *  · 但它不需要内容 —— 那里露出来的是封面本体，本来就长这样；
- *  · 而"再画一遍"要依赖 `Canvas.drawImage` 与 `Image`+`ContentScale` 两套取景
- *    逐像素重合，半像素偏差就是一层淡重影。留着出血、不填内容，风险为零。
+ * 第 84 批曾把出血区留空（只为了把图层顶边挪进封面、不叠第二层像素）。换成单层渐进
+ * 模糊后留空会出事：同一个模糊层在贴缝几行的核会取样镜面线上方的透明像素，把 alpha
+ * 稀释成一条横贯全宽的暗线。现在：
+ *
+ *  · 出血区（`[0, seamPx]`）里用与封面框 **完全相同的取景与整数落点**重画一次封面
+ *    （[coverPlacement]）—— 与上面的 `Image` 逐像素重合，不会读成重影；
+ *  · 镜面线以下（`[seamPx, 节点底]`）把同一张位图翻折（[mirrorBounds]），整层
+ *    从上到下没有透明像素，模糊核在接缝处取样到的全是实心的封面/镜像像素；
+ *  · 像素坐标一律用布局的整数像素（`roundToPx`），不再拿 `Dp.toPx()` 的小数去取整 ——
+ *    那会让镜面线和真实布局差出半个到一个像素，接缝两侧整体错位。
  */
 @Composable
 private fun RampLayerContent(
     cover: ImageBitmap,
     band: Dp,
     heroHeight: Dp,
-    height: Dp,
     contentScale: ContentScale,
 ) {
-    val bandPx = with(LocalDensity.current) { band.toPx() }
-    val heroPx = with(LocalDensity.current) { heroHeight.toPx() }
-    val heightPx = with(LocalDensity.current) { height.toPx() }
+    val density = LocalDensity.current
+    val seamPx = with(density) { band.roundToPx() }
+    val heroFramePx = with(density) { heroHeight.roundToPx() }
 
     Canvas(modifier = Modifier.fillMaxSize()) {
         // 取景换算放在绘制里做：`size` 只有到这里才是最终宽度。
         val factor = contentScale.computeScaleFactor(
             Size(cover.width.toFloat(), cover.height.toFloat()),
-            Size(size.width, heroPx),
+            Size(size.width, heroFramePx.toFloat()),
         )
-        val fit = coverFit(factor.scaleX, factor.scaleY, cover.width, cover.height, size.width)
+        val placement = coverPlacement(
+            coverWidth = cover.width,
+            coverHeight = cover.height,
+            nodeWidth = size.width.roundToInt(),
+            heroFramePx = heroFramePx,
+            seamPx = seamPx,
+            scaleX = factor.scaleX,
+            scaleY = factor.scaleY,
+            alignment = CoverLayout.HeroContentAlignment,
+        )
+        val dstOffset = IntOffset(placement.left, placement.top)
+        val dstSize = IntSize(placement.width, placement.height)
+        val srcSize = IntSize(cover.width, cover.height)
+        val seam = seamPx.toFloat()
 
-        // 镜面线以上那 [band] 是**留空**的出血区（见 [CoverRamp]）：不画任何东西，
-        // 只是为了把图层的上边缘挪到封面里看不见的地方。画反而有害 —— 那会在封面上
-        // 叠一层"同一张图的第二次绘制"，半像素差异就会读成重影。
-        //
-        // 镜面线以下：绕 y = bandPx 翻折。先画到 [band-mirrorPx, band]，翻折后正好落到
-        // [band, band+mirrorPx]，且行序反转 —— 这就是镜像。
-        //
-        // 只翻折封面高度那么长的像素：倒影区往往比封面高（页底到镜面线），多出来的
-        // 那截本来就该是纯色场。截断成"镜像的镜像"会把封面顶再次搬回来。
-        val mirrorPx = minOf(heightPx, heroPx)
-        withTransform({
-            translate(left = 0f, top = 2f * bandPx)
-            scale(scaleX = 1f, scaleY = -1f, pivot = Offset.Zero)
-        }) {
-            drawCoverRows(
-                cover = cover,
-                fit = fit,
-                frameTop = heroPx - mirrorPx,
-                frameRows = mirrorPx,
-                dstTop = bandPx - mirrorPx,
-                dstHeight = mirrorPx,
+        // 1) 出血区：封面本体（与封面框里的 Image 同一落点），裁到镜面线以上。
+        clipRect(top = 0f, bottom = seam) {
+            drawImage(
+                image = cover,
+                srcOffset = IntOffset.Zero,
+                srcSize = srcSize,
+                dstOffset = dstOffset,
+                dstSize = dstSize,
+                filterQuality = FilterQuality.Low,
             )
         }
-    }
-}
 
-/**
- * 把封面框里 [frameTop] 起的 [frameRows] 行，按 [fit] 换算成源图矩形，画到 [dstTop]。
- *
- * `frameRows`/`dstHeight` 都按"一行源像素对应一行目标像素"的等比关系给，所以这里
- * 只有一次取整，接缝处的半像素误差不会累积。
- */
-private fun DrawScope.drawCoverRows(
-    cover: ImageBitmap,
-    fit: CoverFit,
-    frameTop: Float,
-    frameRows: Float,
-    dstTop: Float,
-    dstHeight: Float,
-) {
-    val srcX = ((-fit.offsetX) / fit.scaleX).roundToInt().coerceIn(0, cover.width - 1)
-    val srcWidth = (size.width / fit.scaleX).roundToInt().coerceIn(1, cover.width - srcX)
-    val srcY = ((frameTop - fit.offsetY) / fit.scaleY).roundToInt().coerceIn(0, cover.height - 1)
-    val srcHeight = (frameRows / fit.scaleY).roundToInt().coerceIn(1, cover.height - srcY)
-    // 多画 1px：镜像首行与带子末行是同一份内容，重叠不会露缝，取整却可能留缝。
-    drawImage(
-        image = cover,
-        srcOffset = IntOffset(srcX, srcY),
-        srcSize = IntSize(srcWidth, srcHeight),
-        dstOffset = IntOffset(0, floor(dstTop).toInt()),
-        dstSize = IntSize(size.width.roundToInt(), ceil(dstHeight).toInt() + 1),
-        filterQuality = FilterQuality.Low,
-    )
+        // 2) 镜面线以下：同一张位图绕 y = seam 翻折，裁到 [seam, 节点底]。
+        clipRect(top = seam, bottom = size.height) {
+            withTransform({
+                translate(left = 0f, top = 2f * seam)
+                scale(scaleX = 1f, scaleY = -1f, pivot = Offset.Zero)
+            }) {
+                drawImage(
+                    image = cover,
+                    srcOffset = IntOffset.Zero,
+                    srcSize = srcSize,
+                    dstOffset = dstOffset,
+                    dstSize = dstSize,
+                    filterQuality = FilterQuality.Low,
+                )
+            }
+        }
+    }
 }
 
 /** 倒影区的压暗渐变：镜面线处透明，到倒影 [ScrimFullAt] 处到 [ScrimMax]，一直保持到页底。 */

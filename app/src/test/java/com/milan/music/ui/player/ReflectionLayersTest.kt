@@ -1,6 +1,7 @@
 package com.milan.music.ui.player
 
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import org.junit.Assert.assertEquals
@@ -144,7 +145,7 @@ class ReflectionLayersTest {
             val seamFraction = CoverRamp.value / node
             val seam = stops.first { it.fraction >= seamFraction - 1e-4f }
             assertEquals("镜面线处必须零半径", 0.dp, seam.radius)
-            // 镜面线之前不许出现非零半径：出血区里任何糊度都会透过留空区压到封面上。
+            // 镜面线之前不许出现非零半径：出血区里画的是封面本体，任何糊度都会压到封面上。
             for (stop in stops) {
                 if (stop.fraction < seamFraction - 1e-4f) {
                     assertEquals("出血区 ${stop.fraction} 处必须零半径", 0.dp, stop.radius)
@@ -260,7 +261,7 @@ class ReflectionLayersTest {
         assertEquals("出血必须正好是最大模糊半径", maxRadius.value, CoverRamp.value, 1e-4f)
         assertTrue("出血不能缩到最大半径以下", CoverRamp >= maxRadius)
 
-        // 出血区里半径必须全程为 0：那里留空，露出来的就是封面本体。
+        // 出血区里半径必须全程为 0：那里画的是封面本体，糊了就会在封面上压出模糊带。
         // 渐进 stop 的 fraction 0 段就是这条约束的投影（见 `the bleed and the seam stay unblurred`）。
         val seamFraction = CoverRamp.value / (CoverRamp + height).value
         val stops = progressiveStops(height)
@@ -386,22 +387,84 @@ class ReflectionLayersTest {
         assertTrue(coverRowAt(bandPx + heroPx * 2, bandPx, heroPx) < 0f)
     }
 
-    @Test
-    fun `fit centres the horizontal crop and never shifts vertically`() {
-        // 方图铺满 873×960：纵向多给 5%，所以缩放后宽 960/1.05 = 914px，左右各裁
-        // (914−873)/2 = 20.6px（占 2.3%，与 `HeroContentScale` 文档的实测口径一致）。
-        // 纵向偏移必须恒为 0 —— 一旦不为 0，镜面线两侧会整体错开，那正是上一版的位置。
-        val drawn = 960f / 1.05f
-        val fit = coverFit(
-            scaleX = drawn / 512f,
-            scaleY = 960f / 512f,
-            srcWidth = 512,
-            srcHeight = 512,
-            dstWidth = 873f,
+    /** 按 `HeroContentScale` 取景算出封面落点 —— 与播放页传入的取景逐字同源。 */
+    private fun placementFor(
+        coverWidth: Int,
+        coverHeight: Int,
+        nodeWidth: Int,
+        heroFramePx: Int,
+        seamPx: Int,
+    ): CoverPlacement {
+        val factor = CoverLayout.HeroContentScale.computeScaleFactor(
+            Size(coverWidth.toFloat(), coverHeight.toFloat()),
+            Size(nodeWidth.toFloat(), heroFramePx.toFloat()),
         )
-        assertEquals(0f, fit.offsetY, 0.001f)
-        assertEquals((873f - drawn) / 2f, fit.offsetX, 0.5f)
-        assertEquals("左右各裁 2.3%", 2.3f, -fit.offsetX / drawn * 100f, 0.15f)
+        return coverPlacement(
+            coverWidth = coverWidth,
+            coverHeight = coverHeight,
+            nodeWidth = nodeWidth,
+            heroFramePx = heroFramePx,
+            seamPx = seamPx,
+            scaleX = factor.scaleX,
+            scaleY = factor.scaleY,
+            alignment = CoverLayout.HeroContentAlignment,
+        )
+    }
+
+    @Test
+    fun `the cover placement is centred horizontally and top aligned`() {
+        // 方图铺满 873×960：纵向多给 5%，所以缩放后宽 960/1.05 = 914px，左右各裁
+        // (914−873)/2 = 20.5px（占 2.3%，与 `HeroContentScale` 文档的实测口径一致）。
+        // 落点尺寸与 `Image`/`PainterNode` 一样取整；纵向偏移必须为 0（TopCenter）。
+        val heroFramePx = 960
+        val seamPx = 76
+        val placement = placementFor(512, 512, 873, heroFramePx, seamPx)
+        assertEquals(914, placement.width)
+        assertEquals(960, placement.height)
+        assertEquals(-20.5f, placement.left.toFloat(), 1f)
+        // 节点顶在屏幕上是 heroFramePx - seamPx；加上节点内 top 必须正好回到封面框顶 0
+        // —— 出血区重画的封面才能与上方 Image 逐像素重合，而不是叠出一层重影。
+        assertEquals(0, placement.top + heroFramePx - seamPx)
+        assertEquals("左右各裁 2.3%", 2.3f, -placement.left.toFloat() / placement.width * 100f, 0.15f)
+    }
+
+    @Test
+    fun `the reflection layer repaints the cover above the seam`() {
+        // 2026-12-15：出血区留空会让单层渐进模糊在贴缝几行取到透明像素、把 alpha 稀释成
+        // 一条暗线。现在出血区重画封面本体：落点必须与封面框里 Image 的落点完全一致
+        //（同一节点顶偏移回来就是封面框顶），否则会在封面上叠出第二层重影。
+        val heroFramePx = 1380
+        val seamPx = 102 // 34dp × 3.0
+        for ((w, h) in listOf(512 to 512, 512 to 640, 640 to 640)) {
+            val placement = placementFor(w, h, 1256, heroFramePx, seamPx)
+            val nodeTopOnScreen = heroFramePx - seamPx
+            assertEquals("出血区封面的屏幕落点必须回到封面框顶", 0, placement.top + nodeTopOnScreen)
+            // 出血区在节点里的可见范围是 [0, seamPx]；封面的底边必须至少盖到镜面线，
+            // 否则镜面线上方最后几行仍是透明，模糊核照样会取到透明像素。
+            assertTrue(
+                "${w}x$h 封面底边够不到镜面线：${placement.top + placement.height} < $seamPx",
+                placement.top + placement.height >= seamPx,
+            )
+        }
+    }
+
+    @Test
+    fun `the mirror sits exactly below the seam without a one pixel stretch`() {
+        // 旧实现用 floor(dstTop) + ceil(dstHeight)+1，把镜像上移 1px、纵向拉长 1px
+        // （2026-12-15 真机：镜像轴比几何镜面线高约 1~2px，接缝两侧行对不齐）。
+        // 现在镜像就是整张封面绕 seam 翻折：框底那一行恒落在 seam 上。
+        val heroFramePx = 1380
+        val seamPx = 102
+        for ((w, h) in listOf(512 to 512, 512 to 640, 640 to 640, 640 to 512)) {
+            val placement = placementFor(w, h, 1256, heroFramePx, seamPx)
+            val bounds = mirrorBounds(placement, seamPx)
+            assertEquals("框底那一行必须落在 seam 上", seamPx + heroFramePx, bounds.last)
+            assertEquals("镜像高度 = 位图落点高度，不许多算 1px", placement.height, bounds.last - bounds.first)
+            assertTrue(
+                "${w}x$h 镜像必须覆盖镜面线以下第一行（像素对齐后不许留缝）",
+                bounds.first <= seamPx,
+            )
+        }
     }
 
     @Test

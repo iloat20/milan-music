@@ -113,9 +113,20 @@ class PlayerController(
      */
     private var progressObserved = false
 
+    /**
+     * 宿主服务（[PlaybackService]）是否正在运行 —— 由服务的 onCreate/onDestroy 回调维护。
+     *
+     * 播放器归进程，服务的生死控制器以前无从得知：服务被系统回收后 `sessionHostRequested`
+     * 还是 true，之后不会再有 startService，通知栏里的播放器就一直空着（2026-12-15
+     * 用户反馈"放着歌，通知栏的播放器还会消失"）。现在服务自己报生死，控制器据此自愈。
+     */
+    private var sessionHostAlive = false
+
     /** 已经请求过拉起承载会话的服务，避免每次操作都发一次 startService。 */
     private var sessionHostRequested = false
 
+    /** 宿主掉线、播放仍在继续时的重试协程（见 [startSessionHostRetry]）。 */
+    private var sessionHostRetry: Job? = null
 
     private val listener = object : Player.Listener {
         override fun onEvents(player: Player, events: Player.Events) {
@@ -126,13 +137,10 @@ class PlayerController(
             if (events.contains(Player.EVENT_IS_PLAYING_CHANGED)) {
                 if (player.isPlaying) {
                     startProgressLoop()
-                    // 真正出声之后才需要系统控件，这也是唯一该拉起服务的时机。
+                    // 真正出声之后才需要系统控件；宿主不在就拉起来（已在跑时是空操作）。
                     ensureSessionHost()
                 } else {
                     stopProgressLoop()
-                    // 暂停后系统会回收只挂着暂停队列的媒体服务，标记跟着作废：
-                    // 下一次开播要能重新把它拉起来，否则通知栏再也不出现。
-                    sessionHostRequested = false
                 }
             }
         }
@@ -152,15 +160,35 @@ class PlayerController(
                 // ticker again after the player sheet is reopened.
                 if (progressObserved && controller.isPlaying) {
                     startProgressLoop()
+                    // 回到播放页时如果宿主不在（后台被回收后一直没机会拉），这里补一次。
+                    ensureSessionHost()
                 } else {
                     stopProgressLoop()
-                    // 暂停后系统会回收只挂着暂停队列的媒体服务，标记跟着作废：
-                    // 下一次开播要能重新把它拉起来，否则通知栏再也不出现。
-                    sessionHostRequested = false
                 }
             }
         }
         controller.addListener(listener)
+    }
+
+    /** [PlaybackService.onCreate] 装配完会话后回调（主线程）。 */
+    fun onSessionHostStarted() {
+        sessionHostAlive = true
+        sessionHostRequested = false
+        sessionHostRetry?.cancel()
+        sessionHostRetry = null
+    }
+
+    /**
+     * [PlaybackService.onDestroy] 回调（主线程）。
+     *
+     * 服务是被系统回收、还是随停歌正常销毁，控制器都在这里才知道。播放器归进程，声音
+     * 不会跟着服务消失；如果播放仍在继续，立刻按退避节奏把宿主拉回来，通知栏和锁屏
+     * 才有机会在用户下一次看到之前恢复。
+     */
+    fun onSessionHostStopped() {
+        sessionHostAlive = false
+        sessionHostRequested = false
+        if (isPlaybackActive()) startSessionHostRetry()
     }
 
     /**
@@ -168,20 +196,62 @@ class PlayerController(
      *
      * 播放不依赖它：声音来自进程里的播放器。它只负责通知栏、锁屏、蓝牙和前台
      * 保活。后台调用会被系统拒绝（`BackgroundServiceStartNotAllowedException`），
-     * 那就把标记复位，等下一次用户操作再试 —— 这条路上不会再出现"因为服务没起来
+     * 那就把标记复位，等下一次用户操作或重试再试 —— 这条路上不会再出现"因为服务没起来
      * 所以没声音"。
      */
     private fun ensureSessionHost() {
-        if (sessionHostRequested) return
+        if (sessionHostAlive || sessionHostRequested) return
+        startSessionHost()
+    }
+
+    /**
+     * 发送一次 startService 请求。
+     *
+     * 服务已在运行时这次调用也不是空操作：`PlaybackService.onStartCommand` 会借机让
+     * media3 重算一遍通知（播放中被划掉的媒体控件在这里重新挂回去）；服务不在时
+     * 才会真的 onCreate。
+     */
+    private fun startSessionHost() {
         sessionHostRequested = true
         SessionTrace.record(context, "client start service")
-        runCatching { context.startService(Intent(context, PlaybackService::class.java)) }
-            .onFailure { error ->
-                sessionHostRequested = false
-                Log.w(TAG, "start playback service failed", error)
-                SessionTrace.record(context, "start service failed ${describe(error)}")
-            }
+        try {
+            context.startService(Intent(context, PlaybackService::class.java))
+        } catch (error: RuntimeException) {
+            sessionHostRequested = false
+            Log.w(TAG, "start playback service failed", error)
+            SessionTrace.record(context, "start service failed ${describe(error)}")
+            if (isPlaybackActive()) startSessionHostRetry()
+        }
     }
+
+    /** 播放还在继续（队列非空且 playWhenReady）—— 宿主值得被拉回来。 */
+    private fun isPlaybackActive(): Boolean = try {
+        controller.mediaItemCount > 0 && controller.playWhenReady
+    } catch (e: IllegalStateException) {
+        Log.d(TAG, "playback state unavailable", e)
+        false
+    }
+
+    /**
+     * 宿主掉线后按 [sessionHostRetryDelayMs] 退避重试（500ms 起、封顶 30s）。
+     *
+     * 只在一件事成立时继续：播放还在继续、宿主还没回来。播放一停就停手；用户回前台
+     * 时 [onUiStarted] 会再补一次（那条路径在可见状态下不受后台启动限制）。
+     */
+    private fun startSessionHostRetry() {
+        if (sessionHostRetry?.isActive == true) return
+        sessionHostRetry = scope.launch {
+            var attempt = 0
+            while (isActive && !sessionHostAlive && isPlaybackActive()) {
+                delay(sessionHostRetryDelayMs(attempt))
+                if (sessionHostAlive || !isPlaybackActive()) break
+                attempt++
+                sessionHostRequested = false
+                startSessionHost()
+            }
+        }
+    }
+
     /** 给界面看的一句失败原因：类名 + message，足够定位，也不至于太长。 */
     private fun describe(error: Throwable): String {
         val message = error.message?.take(120).orEmpty()
@@ -195,26 +265,39 @@ class PlayerController(
     /**
      * 界面回到前台的入口。
      *
-     * 会话宿主服务可能已经被系统回收（后台内存压力、前台服务超时），而控制器
-     * 这边不一定知道：`sessionHostRequested` 还是 true，于是再也没有 startService，
-     * 通知栏和锁屏就一直空着。回到前台时强制重发一次——服务已经在跑时这是空操作。
+     * 回到前台时**无条件重发一次** startService：服务还在时走 `PlaybackService.onStartCommand`
+     * → 让 media3 重算一遍通知（被划掉/被系统收起的媒体控件在这里重新挂回去）；服务
+     * 已被系统回收时重新拉起会话。此时应用已可见，不受后台启动限制。
      *
      * 没有队列就没有东西要展示，不拉起一个空会话。
      */
     fun onUiStarted() {
         if (_state.value.queueSize <= 0) return
+        sessionHostRetry?.cancel()
+        sessionHostRetry = null
         sessionHostRequested = false
-        ensureSessionHost()
+        startSessionHost()
     }
 
     /** 没有队列在播时，承载会话的服务就没有存在的意义。 */
     private fun stopServiceIfIdle() {
-        if (_state.value.queueSize > 0) return
+        if (_state.value.queueSize > 0 || liveItemCount() > 0) return
+        sessionHostAlive = false
         sessionHostRequested = false
+        sessionHostRetry?.cancel()
+        sessionHostRetry = null
         // 下一次同一首歌再入队时要重新推一次小组件，不能因为 dedupe 键相同而跳过。
         lastWidgetSnapshot = null
         runCatching { context.stopService(Intent(context, PlaybackService::class.java)) }
             .onFailure { Log.w(TAG, "stopService failed", it) }
+    }
+
+    /** 直接问播放器要队列长度 —— 缓存的 `_state` 在转场瞬间可能还没跟上。 */
+    private fun liveItemCount(): Int = try {
+        controller.mediaItemCount
+    } catch (e: IllegalStateException) {
+        Log.d(TAG, "item count unavailable", e)
+        0
     }
 
     /**
@@ -301,6 +384,11 @@ class PlayerController(
             }
         }
         refresh()
+        // 起播请求发生在界面可见时（打开应用的自动起播、点歌、小组件把界面拉起来）：
+        // 这是拉起会话宿主最好的时机 —— 等服务被后台启动限制拦、或 Android 17 上
+        // 前台服务拿不到 WIU（while-in-use）能力时再补就晚了。服务先起来，播放一
+        // READY 就直接进前台，通知栏也跟着出现。
+        if (autoPlay) ensureSessionHost()
     }
 
     fun togglePlayPause() {
@@ -315,6 +403,7 @@ class PlayerController(
             }
         }
         refresh()
+        if (isPlaybackActive()) ensureSessionHost()
     }
 
     /**
@@ -331,6 +420,7 @@ class PlayerController(
             mediaController.play()
         }
         refresh()
+        if (isPlaybackActive()) ensureSessionHost()
     }
 
     fun next() {
